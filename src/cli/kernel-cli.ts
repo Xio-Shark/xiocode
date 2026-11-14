@@ -5,12 +5,22 @@ import { DatabaseSync } from "node:sqlite";
 
 import { DomainLockedError, ExecutionDomain } from "@xioflow/kernel";
 
+import {
+  connectWorkspaceMedium,
+  detectAvailableConfinementDriverNames,
+  inspectWorkspaceArbiter,
+  probePlatformConfinement,
+  probeReaperProtocol,
+  resolveSharedWorkspaceDomainPath,
+} from "../runtime/process/kernel-medium-bridge.ts";
 import { kernelDomainRoot } from "../runtime/process/kernel-process.ts";
+import { createCliStyle, shouldStyleCli, type CliStyle } from "./cli-style.ts";
 
 export type KernelCliOptions = Readonly<{
   write?: (chunk: string) => void;
   writeErr?: (chunk: string) => void;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
 }>;
 
 type Verdict = "confirmed_stopped" | "abandon_with_residuals";
@@ -22,22 +32,30 @@ export async function runKernelCli(
   const write = options.write ?? ((chunk: string) => process.stdout.write(chunk));
   const writeErr = options.writeErr ?? ((chunk: string) => process.stderr.write(chunk));
   const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const s = createCliStyle({
+    enabled: shouldStyleCli({ env, hasCustomWriter: options.write !== undefined || options.writeErr !== undefined }),
+    env,
+  });
 
   const subCommand = args[0];
 
   if (!subCommand || args.includes("--help") || args.includes("-h") || subCommand === "help") {
-    write(kernelHelp(env));
+    write(kernelHelp(env, s));
     return 0;
   }
 
   if (subCommand === "adjudicate") {
-    return handleAdjudicate(args.slice(1), env, write, writeErr);
+    return handleAdjudicate(args.slice(1), env, write, writeErr, s);
   }
   if (subCommand === "status") {
-    return handleStatus(args.slice(1), env, write);
+    return handleStatus(args.slice(1), env, write, s);
+  }
+  if (subCommand === "arbiter") {
+    return handleArbiter(args.slice(1), cwd, env, write, writeErr, s);
   }
 
-  writeErr(`Unknown kernel subcommand: "${subCommand}"\n\n${kernelHelp(env)}`);
+  writeErr(`Unknown kernel subcommand: "${subCommand}"\n\n${kernelHelp(env, s)}`);
   return 1;
 }
 
@@ -46,6 +64,7 @@ async function handleAdjudicate(
   env: NodeJS.ProcessEnv,
   write: (chunk: string) => void,
   writeErr: (chunk: string) => void,
+  s: CliStyle,
 ): Promise<number> {
   const parsed = parseAdjudicateArgs(args);
   if (!parsed.opId) {
@@ -75,27 +94,27 @@ async function handleAdjudicate(
     domain = ExecutionDomain.acquire(domainPath, opDomainId);
     const record = await domain.adjudicate(parsed.opId, verdict, actor, parsed.note);
 
-    write(`\x1b[32m✔ Adjudication recorded\x1b[0m\n`);
-    write(`  Operation ID:       ${record.operationId}\n`);
-    write(`  Verdict:            ${record.verdict}\n`);
-    write(`  Actor:              ${record.actor}\n`);
-    write(`  Decided At:         ${record.decidedAt}\n`);
+    write(`${s.success("✔ Adjudication recorded")}\n`);
+    write(`  ${s.muted("Operation ID:".padEnd(20))}${record.operationId}\n`);
+    write(`  ${s.muted("Verdict:".padEnd(20))}${record.verdict}\n`);
+    write(`  ${s.muted("Actor:".padEnd(20))}${record.actor}\n`);
+    write(`  ${s.muted("Decided At:".padEnd(20))}${record.decidedAt}\n`);
     if (record.residualPids && record.residualPids.length > 0) {
-      write(`  Residual PIDs:      ${record.residualPids.join(", ")}\n`);
+      write(`  ${s.muted("Residual PIDs:".padEnd(20))}${record.residualPids.join(", ")}\n`);
     }
     if (record.note) {
-      write(`  Note:               ${record.note}\n`);
+      write(`  ${s.muted("Note:".padEnd(20))}${record.note}\n`);
     }
     return 0;
   } catch (err) {
     if (err instanceof DomainLockedError) {
       writeErr(
-        `\x1b[31m✖ The domain is owned by a running XioCode session (pid ${err.ownerPid}).\x1b[0m\n`
+        `${s.danger(`✖ The domain is owned by a running XioCode session (pid ${err.ownerPid}).`)}\n`
           + `  Adjudicate from inside that session: /kernel adjudicate ${parsed.opId}\n`,
       );
       return 1;
     }
-    writeErr(`\x1b[31m✖ Adjudication failed:\x1b[0m ${err instanceof Error ? err.message : String(err)}\n`);
+    writeErr(`${s.danger("✖ Adjudication failed:")} ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   } finally {
     domain?.close();
@@ -115,31 +134,132 @@ function handleStatus(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   write: (chunk: string) => void,
+  s: CliStyle,
 ): number {
   const root = kernelDomainRoot(env);
   const all = args.includes("--all");
   const summaries = listDomains(root).map(summarizeDomain);
   const shown = all
     ? summaries
-    : summaries.filter((s) => s.owner === "crashed" || s.unfinished > 0 || s.indeterminate.length > 0);
-  write(`kernel domains: ${root} (${summaries.length} total)\n`);
+    : summaries.filter((entry) => entry.owner === "crashed" || entry.unfinished > 0 || entry.indeterminate.length > 0);
+  write(`${s.brand(`kernel domains: ${root}`)} ${s.muted(`(${summaries.length} total)`)}\n`);
   if (shown.length === 0) {
-    write(all ? "  (none)\n" : "  nothing needs attention — no crashed owners, unfinished or indeterminate operations\n");
+    write(
+      all
+        ? `  ${s.muted("(none)")}\n`
+        : `  ${s.success("✔")} nothing needs attention — no crashed owners, unfinished or indeterminate operations\n`,
+    );
     return 0;
   }
   for (const summary of shown) {
     const owner = summary.owner === "live"
-      ? `live session pid ${summary.ownerPid}`
-      : summary.owner === "crashed" ? `crashed owner pid ${summary.ownerPid} (recovered on next launch in this workspace)` : "closed";
-    write(`\n  ${path.basename(summary.domainPath)}\n    owner: ${owner}\n    unfinished operations: ${summary.unfinished}\n`);
+      ? s.accent(`live session pid ${summary.ownerPid}`)
+      : summary.owner === "crashed"
+        ? s.warn(`crashed owner pid ${summary.ownerPid} (recovered on next launch in this workspace)`)
+        : s.muted("closed");
+    write(
+      `\n  ${s.bold(path.basename(summary.domainPath))}\n`
+        + `    owner: ${owner}\n`
+        + `    unfinished operations: ${summary.unfinished}\n`,
+    );
     for (const op of summary.indeterminate) {
       const how = summary.owner === "live"
         ? `/kernel adjudicate ${op.id}  (in that session)`
         : `xio kernel adjudicate ${op.id} --domain ${summary.domainPath}`;
-      write(`    indeterminate: ${op.id} (${op.name}) → ${how}\n`);
+      write(`    ${s.warn("indeterminate:")} ${op.id} (${op.name}) → ${how}\n`);
     }
   }
   return 0;
+}
+
+/** `xio kernel arbiter [--workspace <dir>] [--domain <path>] [--ensure] [--shutdown]`. */
+async function handleArbiter(
+  args: readonly string[],
+  defaultCwd: string,
+  env: NodeJS.ProcessEnv,
+  write: (chunk: string) => void,
+  writeErr: (chunk: string) => void,
+  s: CliStyle,
+): Promise<number> {
+  let workspace = defaultCwd;
+  let explicitDomain: string | undefined;
+  let ensure = false;
+  let shutdown = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--workspace" && i + 1 < args.length) {
+      workspace = path.resolve(args[++i]!);
+    } else if (arg === "--domain" && i + 1 < args.length) {
+      explicitDomain = path.resolve(args[++i]!);
+    } else if (arg === "--ensure") {
+      ensure = true;
+    } else if (arg === "--shutdown") {
+      shutdown = true;
+    }
+  }
+
+  if (ensure && shutdown) {
+    writeErr("Error: --ensure and --shutdown cannot be combined.\n");
+    return 1;
+  }
+
+  try {
+    await probePlatformConfinement(env);
+    const reaper = await probeReaperProtocol();
+    const confinement = detectAvailableConfinementDriverNames(env);
+    const domainPath = explicitDomain ?? resolveSharedWorkspaceDomainPath(workspace, env);
+
+    if (shutdown) {
+      const current = await inspectWorkspaceArbiter(workspace, { domainPath, env });
+      if (current.state !== "live") {
+        write(`arbiter: inactive for ${current.workspaceRoot}\n`);
+        return 0;
+      }
+      const client = await connectWorkspaceMedium(workspace, { domainPath, mode: "arbiter" });
+      try {
+        if ("shutdownArbiter" in client && typeof client.shutdownArbiter === "function") {
+          await client.shutdownArbiter();
+        }
+      } finally {
+        await client.close();
+      }
+      write(`${s.success("✔")} arbiter stopped (was pid ${current.pid})\n`);
+      return 0;
+    }
+
+    if (ensure) {
+      const medium = await connectWorkspaceMedium(workspace, { domainPath, mode: "arbiter" });
+      await medium.observe();
+      await medium.close();
+    }
+
+    const status = await inspectWorkspaceArbiter(workspace, { domainPath, env });
+    write(`${s.brand("workspace:")} ${status.workspaceRoot}\n`);
+    write(`${s.muted("domain:")}    ${status.domainPath}\n`);
+    write(
+      `${s.muted("reaper:")}    ${
+        reaper.available
+          ? `${reaper.protocol ?? "xio-reaper/1"} (scope=${reaper.treeScope ?? "tracked_tree"}, vfs=${reaper.vfsTracing ? "shim" : "atime"})`
+          : "unavailable (Node fallback)"
+      }\n`,
+    );
+    write(`${s.muted("confine:")}   ${confinement.length > 0 ? confinement.join(", ") : "none"}\n`);
+
+    if (status.state === "live") {
+      write(
+        `${s.muted("arbiter:")}   ${s.success("live")} (pid ${status.pid}, clients=${status.activeClients}, epoch=${status.epoch}, socket=${status.socketPath})\n`,
+      );
+    } else if (status.state === "stale") {
+      write(`${s.muted("arbiter:")}   ${s.warn(`stale manifest (pid ${status.pid}; auto-cleaned on next connect)`)}\n`);
+    } else {
+      write(`${s.muted("arbiter:")}   on-demand (idle — spawns automatically when shared medium connects)\n`);
+    }
+    return 0;
+  } catch (err) {
+    writeErr(`${s.danger("✖ Arbiter command failed:")} ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
 }
 
 function listDomains(root: string): string[] {
@@ -260,27 +380,29 @@ function actorName(env: NodeJS.ProcessEnv): string {
   }
 }
 
-function kernelHelp(env: NodeJS.ProcessEnv): string {
-  return `xio kernel — supervised execution kernel management
-
-Domains live under ${kernelDomainRoot(env)} (XIOCODE_KERNEL_DOMAIN_ROOT or <XIO_HOME>/kernel).
-
-Commands:
-  xio kernel status [--all]
-    Domains that need attention: crashed owners, unfinished or indeterminate
-    operations (--all lists every domain).
-
-  xio kernel adjudicate <opId> [options]
-    Resolve an indeterminate operation, releasing its retained leases under an
-    audited journal record. Inside a running session use /kernel adjudicate.
-
-Options (adjudicate):
-  --domain <path>     Domain directory (default: search the domain root)
-  --verdict <type>    confirmed_stopped (default) or abandon_with_residuals
-  --note <text>       Audit note for this adjudication
-
-Examples:
-  xio kernel status
-  xio kernel adjudicate op-abc-toolu_01 --note "verified the process is gone"
-`;
+function kernelHelp(env: NodeJS.ProcessEnv, s: CliStyle): string {
+  return [
+    `${s.brand("xio kernel")} ${s.muted("— supervised OS execution kernel")}`,
+    "",
+    s.muted(`Domains live under ${kernelDomainRoot(env)} (XIOCODE_KERNEL_DOMAIN_ROOT or <XIO_HOME>/kernel).`),
+    "",
+    s.accent("Commands:"),
+    `  ${s.bold("xio kernel status [--all]")}`,
+    "    Domains that need attention: crashed owners, unfinished or indeterminate",
+    "    operations (--all lists every domain).",
+    "",
+    `  ${s.bold("xio kernel arbiter [--workspace <dir>] [--ensure] [--shutdown]")}`,
+    "    Inspect or manage the workspace UDS Micro-Arbiter (xio-arbiter/1), native",
+    "    xio-reaper/1 protocol scope, and available OS write-confinement drivers.",
+    "",
+    `  ${s.bold("xio kernel adjudicate <opId> [options]")}`,
+    "    Resolve an indeterminate operation, releasing its retained leases under an",
+    "    audited journal record. Inside a running session use /kernel adjudicate.",
+    "",
+    s.accent("Options (adjudicate):"),
+    "  --domain <path>     Domain directory (default: search the domain root)",
+    "  --verdict <type>    confirmed_stopped (default) or abandon_with_residuals",
+    "  --note <text>       Audit note for this adjudication",
+    "",
+  ].join("\n");
 }

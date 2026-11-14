@@ -82,4 +82,25 @@ describe("xio kernel", () => {
     expect(missing.code).toBe(1);
     expect(missing.err).toContain(`no execution domain under ${root}`);
   });
+
+  it("arbiter inspects and manages the workspace UDS Micro-Arbiter", async () => {
+    const shortRoot = fs.realpathSync(fs.mkdtempSync("/tmp/xio-kcli-"));
+    cleanups.push(() => fs.rmSync(shortRoot, { recursive: true, force: true }));
+    const ws = path.join(shortRoot, "ws");
+    const domain = path.join(shortRoot, "dom");
+    fs.mkdirSync(ws);
+
+    const idle = await cli(["arbiter", "--workspace", ws, "--domain", domain], process.env);
+    expect(idle.code).toBe(0);
+    expect(idle.out).toContain(`workspace: ${ws}`);
+    expect(idle.out).toContain("arbiter:   on-demand (idle");
+
+    const ensured = await cli(["arbiter", "--workspace", ws, "--domain", domain, "--ensure"], process.env);
+    expect(ensured.code).toBe(0);
+    expect(ensured.out).toContain("arbiter:   live");
+
+    const stopped = await cli(["arbiter", "--workspace", ws, "--domain", domain, "--shutdown"], process.env);
+    expect(stopped.code).toBe(0);
+    expect(stopped.out).toContain("arbiter stopped");
+  });
 });

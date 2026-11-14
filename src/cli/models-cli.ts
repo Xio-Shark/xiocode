@@ -1,3 +1,4 @@
+import { createCliStyle, shouldStyleCli } from "./cli-style.ts";
 import { formatCredentialMigration, loadCredentials, migrateCredentialNames, saveProviderCredential } from "./credentials.ts";
 import { PROVIDER_PRESETS } from "./provider-catalog.ts";
 import { ensureConfigFile } from "./ensure-config.ts";
@@ -96,11 +97,37 @@ export async function runModelsCli(options: ModelsCliOptions = {}): Promise<numb
     }
   }
 
+  const s = createCliStyle({
+    enabled: shouldStyleCli({ env, hasCustomWriter: options.write !== undefined }),
+    env,
+  });
   const idWidth = Math.max(28, ...rows.map((row) => row.id.length)) + 2;
   const priceWidth = Math.max(16, ...rows.map((row) => row.price.length)) + 2;
-  const endpointWidth = Math.max(...rows.map((row) => row.endpoint.length), 0) + 2;
+  const endpointWidth = Math.max(10, ...rows.map((row) => row.endpoint.length)) + 2;
+  if (s.enabled) {
+    const header = `${"MODEL".padEnd(idWidth)}${"PRICING (IN/OUT)".padEnd(priceWidth)}${"ENDPOINT".padEnd(endpointWidth)}STATUS`;
+    write(`${s.muted(header)}\n${s.rule(Math.min(96, header.length + 12))}\n`);
+  }
   for (const row of rows) {
-    write(`${row.id.padEnd(idWidth)}${row.price.padEnd(priceWidth)}${row.endpoint.padEnd(endpointWidth)}${row.tags}`.trimEnd() + "\n");
+    if (!s.enabled) {
+      write(`${row.id.padEnd(idWidth)}${row.price.padEnd(priceWidth)}${row.endpoint.padEnd(endpointWidth)}${row.tags}`.trimEnd() + "\n");
+      continue;
+    }
+    const isDefault = row.tags.includes("(default)");
+    const idCell = isDefault ? s.accent(row.id.padEnd(idWidth)) : s.brand(row.id.padEnd(idWidth));
+    const priceCell = s.muted(row.price.padEnd(priceWidth));
+    const endpointCell = s.muted(row.endpoint.padEnd(endpointWidth));
+    const styledTags = row.tags
+      .split(" ")
+      .filter(Boolean)
+      .map((tag) => {
+        if (tag === "(default)") return s.accent(tag);
+        if (tag === "[configured]") return s.success(tag);
+        if (tag === "[offline]") return s.warn(tag);
+        return s.muted(tag);
+      })
+      .join(" ");
+    write(`${idCell}${priceCell}${endpointCell}${styledTags}`.trimEnd() + "\n");
   }
   return options.refresh && [...sources.values()].some((source) => source.error) ? 1 : 0;
 }

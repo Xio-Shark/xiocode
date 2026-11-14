@@ -26,7 +26,7 @@ async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
 
   // Fast path before any dynamic import (including perf origin mark).
-  if (rawArgs.length === 1 && handleXioFlag(rawArgs, writeStdout)) {
+  if (rawArgs.length === 1 && handleXioFlag(rawArgs, writeStdout, { styled: shouldStyleStdout() })) {
     return;
   }
 
@@ -180,4 +180,10 @@ function isDirectRun(): boolean {
 
 function writeStdout(chunk: string): void {
   writeSync(process.stdout.fd, chunk);
+}
+
+function shouldStyleStdout(): boolean {
+  if ("NO_COLOR" in process.env && process.env.NO_COLOR !== undefined) return false;
+  if (process.env.FORCE_COLOR === "0") return false;
+  return Boolean(process.stdout.isTTY);
 }

@@ -1,6 +1,7 @@
 import os from "node:os";
 import { readFile } from "node:fs/promises";
 
+import { createCliStyle, shouldStyleCli } from "./cli-style.ts";
 import { XIO_VERSION } from "./version.ts";
 import { loadCredentials, resolveCredentialsPath } from "./credentials.ts";
 import { resolveConfigPath } from "./ensure-config.ts";
@@ -43,10 +44,17 @@ type CheckRow = Readonly<{
 export async function runDoctorCli(options: DoctorCliOptions = {}): Promise<number> {
   const env = options.env ?? process.env;
   const write = options.write ?? ((chunk: string) => process.stdout.write(chunk));
+  const s = createCliStyle({
+    enabled: shouldStyleCli({ env, hasCustomWriter: options.write !== undefined }),
+    env,
+  });
+  const nodeVersion = options.nodeVersion ?? process.versions.node;
+  const platform = options.platform ?? process.platform;
   const rows: CheckRow[] = [];
 
-  rows.push(checkNode(options.nodeVersion ?? process.versions.node));
-  rows.push(checkPlatform(options.platform ?? process.platform));
+  rows.push(checkNode(nodeVersion));
+  rows.push(checkPlatform(platform));
+  rows.push(await checkKernel(nodeVersion, platform, env));
   rows.push(await checkConfig(env));
   rows.push(await checkTheme(env, options.queryBackground ?? (() => queryTerminalBackground({ env }))));
 
@@ -57,18 +65,26 @@ export async function runDoctorCli(options: DoctorCliOptions = {}): Promise<numb
     rows.push(...await checkConnectivity(keyed, options.fetchImpl));
   }
 
-  write(`XioCode doctor — ${XIO_VERSION} — paste this output into bug reports\n`);
-  write(`OS: ${os.type()} ${os.release()} ${os.arch()}\n\n`);
+  write(`${s.brand("XioCode doctor")} ${s.muted(`— v${XIO_VERSION} — paste this output into bug reports`)}\n`);
+  write(`${s.muted(`OS: ${os.type()} ${os.release()} ${os.arch()}`)}\n`);
+  if (s.enabled) {
+    write(`${s.rule(64)}\n`);
+  } else {
+    write("\n");
+  }
   for (const row of rows) {
-    write(`${symbol(row.status)} ${row.name.padEnd(10)} ${row.detail}\n`);
+    const icon = symbol(row.status, s);
+    const label = s.enabled ? s.bold(row.name.padEnd(10)) : row.name.padEnd(10);
+    write(`${icon} ${label} ${row.detail}\n`);
     if (row.fix && row.status !== "ok") {
-      write(`    → ${row.fix}\n`);
+      write(`    ${s.accent("→")} ${row.fix}\n`);
     }
   }
   const problems = rows.filter((row) => row.status === "fail").length;
   const warnings = rows.filter((row) => row.status === "warn").length;
-  write(`\nResult: ${problems === 0 ? "no blocking problems" : `${problems} problem(s)`}`
-    + `${warnings > 0 ? `, ${warnings} warning(s)` : ""}\n`);
+  const verdict = problems === 0 ? s.success("no blocking problems") : s.danger(`${problems} problem(s)`);
+  const warnSuffix = warnings > 0 ? `, ${s.warn(`${warnings} warning(s)`)}` : "";
+  write(`\n${s.bold("Result:")} ${verdict}${warnSuffix}\n`);
   return problems === 0 ? 0 : 1;
 }
 
@@ -101,6 +117,57 @@ function checkPlatform(platform: NodeJS.Platform): CheckRow {
     };
   }
   return { status: "warn", name: "platform", detail: `${platform} — untested` };
+}
+
+async function checkKernel(
+  nodeVersion: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): Promise<CheckRow> {
+  const [majorRaw, minorRaw] = nodeVersion.split(".");
+  const major = Number(majorRaw);
+  const minor = Number(minorRaw);
+  const nodeOk = major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
+  if (!nodeOk) {
+    return {
+      status: "warn",
+      name: "kernel",
+      detail: "skipped — requires Node >= 22.13 (unflagged node:sqlite)",
+    };
+  }
+  if (platform === "win32") {
+    return {
+      status: "warn",
+      name: "kernel",
+      detail: "built-in fallback — @xioflow/kernel requires Linux or macOS",
+    };
+  }
+  try {
+    const [{ resolveKernelDriver }, { probePlatformConfinement, probeReaperProtocol }] = await Promise.all([
+      import("../runtime/process/kernel-driver.ts"),
+      import("../runtime/process/kernel-medium-bridge.ts"),
+    ]);
+    const choice = resolveKernelDriver(env);
+    const [confinement, reaper] = await Promise.all([
+      probePlatformConfinement(env),
+      choice.name === "reaper" ? probeReaperProtocol() : Promise.resolve(undefined),
+    ]);
+    const proto = reaper?.protocol
+      ? ` (${reaper.protocol}, ${reaper.treeScope ?? "tracked_tree"}, vfs=${reaper.vfsTracing ? "shim" : "atime"})`
+      : ` (${choice.reason})`;
+    const confineLabel = confinement.length > 0 ? confinement.join(", ") : "none";
+    return {
+      status: "ok",
+      name: "kernel",
+      detail: `@xioflow/kernel · ${choice.name}${proto} · confine: ${confineLabel}`,
+    };
+  } catch (error) {
+    return {
+      status: "warn",
+      name: "kernel",
+      detail: `unavailable (${message(error)})`,
+    };
+  }
 }
 
 async function checkConfig(env: NodeJS.ProcessEnv): Promise<CheckRow> {
@@ -257,10 +324,10 @@ function connectivityFix(error: string): string {
     ?? "Retry `xio doctor`; if it persists, open an issue with this output attached.";
 }
 
-function symbol(status: CheckStatus): string {
-  if (status === "ok") return "✅";
-  if (status === "warn") return "⚠️";
-  return "❌";
+function symbol(status: CheckStatus, s: ReturnType<typeof createCliStyle>): string {
+  if (status === "ok") return s.success("✔");
+  if (status === "warn") return s.warn("⚠");
+  return s.danger("✖");
 }
 
 function shortPath(value: string): string {
