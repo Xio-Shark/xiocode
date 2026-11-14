@@ -4,12 +4,11 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { SandboxExecConfinementDriver } from "@xioflow/kernel";
-
 import { DirectRollbackGate } from "../../../extensions/xio-sandbox/src/direct-gate.ts";
 import { gitOk } from "../../../extensions/xio-sandbox/src/git.ts";
 import { ExtensionHost } from "../extension-host.ts";
 import { registerKernelCommand, setConfinement } from "../kernel-binding.ts";
+import { isSandboxExecAvailable } from "./kernel-medium-bridge.ts";
 import { KernelSession } from "./kernel-session.ts";
 
 const SMALL = { headBytes: 4_096, tailBytes: 0, hardCapBytes: 64_000 } as const;
@@ -42,7 +41,7 @@ describe("write confinement", () => {
     expect(session.confinement).toEqual({ enabled: false });
   });
 
-  it.skipIf(!SandboxExecConfinementDriver.isAvailable())(
+  it.skipIf(!isSandboxExecAvailable())(
     "keeps writes inside the workspace, explains a denied write and refuses commands started outside",
     async () => {
       const { session, workspace, outside } = await open();
@@ -68,7 +67,7 @@ describe("write confinement", () => {
     },
   );
 
-  it.skipIf(!SandboxExecConfinementDriver.isAvailable())(
+  it.skipIf(!isSandboxExecAvailable())(
     "lets the kernel vouch for a complete rollback only when every command since the checkpoint was confined",
     async () => {
       const { session, workspace } = await open();
@@ -122,7 +121,7 @@ describe("write confinement", () => {
     },
   );
 
-  it.skipIf(!SandboxExecConfinementDriver.isAvailable())(
+  it.skipIf(!isSandboxExecAvailable())(
     "does not vouch for a rollback while an unconfined service (an MCP server) is running",
     async () => {
       const { session, workspace } = await open();

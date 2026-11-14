@@ -20,6 +20,9 @@ export function fixHintFor(tool: string, message: string): string | undefined {
   const name = tool.toLowerCase();
 
   if (name === "edit" || m.includes("edit failed")) {
+    if (m.includes("changed on disk since last read")) {
+      return "Re-read the file (or inspect the diff above) so your edit targets the current disk revision, then retry.";
+    }
     if (m.includes("not read") || m.includes("before edit")) {
       return "Call read on this path first (or create it with write), then re-run edit with an exact unique old_string.";
     }
@@ -45,6 +48,9 @@ export function fixHintFor(tool: string, message: string): string | undefined {
   }
 
   if (name === "write" || m.includes("write-back")) {
+    if (m.includes("changed on disk since last read")) {
+      return "Re-read the file (or inspect the diff above) before overwriting so concurrent changes are not lost.";
+    }
     if (m.includes("not read") || m.includes("before overwrite")) {
       return "Call read on the existing path first, then re-run write — or write to a new path that does not exist yet.";
     }

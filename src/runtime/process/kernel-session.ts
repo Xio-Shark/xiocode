@@ -22,9 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
-  createConfinementDriver,
   ExecutionDomain,
-  OperationNotActiveError,
   ProcessSupervisor,
   RecoveryEngine,
   ResourceConflictError,
@@ -32,20 +30,27 @@ import {
   type CommitOptions,
   type EvidenceStatus,
   type CommitResult,
-  type DomainStatus,
   type KernelRunStatus,
   type Operation,
   type PlatformDriver,
-  type RecoveryReport,
   type RollbackOperationResult,
   type ServiceHandle,
   type ServiceSpec,
   type SnapshotRef,
 } from "@xioflow/kernel";
 
+type DomainStatus = ReturnType<ExecutionDomain["getStatus"]>;
+type RecoveryReport = Awaited<ReturnType<RecoveryEngine["recover"]>>;
+
 import { OUTPUT_BUDGET_PRESETS } from "./output-collector.ts";
 import type { KernelOperationRef, ProcessRunOptions, ProcessRunResult } from "./process-supervisor.ts";
 import { resolveKernelDriver } from "./kernel-driver.ts";
+import {
+  probePlatformConfinement,
+  probeReaperProtocol,
+  selectPreferredConfinementDriver,
+  type ReaperProtocolSummary,
+} from "./kernel-medium-bridge.ts";
 import { BackgroundJobs } from "./background-jobs.ts";
 import { adjudicationHint } from "./kernel-hint.ts";
 import {
@@ -115,6 +120,8 @@ export class KernelSession {
   readonly recoveryReport: RecoveryReport | undefined;
   /** The platform driver supervising processes, and why it was chosen. */
   readonly driver: Readonly<{ name: string; reason: string }>;
+  /** Native `xio-reaper/1` protocol metadata when supervised by the reaper driver. */
+  readonly reaperProtocol: ReaperProtocolSummary | undefined;
   /** Background commands (`bash` with `background: true`), stopped when the session ends. */
   readonly jobs: BackgroundJobs;
 
@@ -135,8 +142,10 @@ export class KernelSession {
     supervisor: ProcessSupervisor,
     recoveryReport: RecoveryReport | undefined,
     driver: Readonly<{ name: string; reason: string }>,
+    reaperProtocol: ReaperProtocolSummary | undefined,
   ) {
     this.driver = driver;
+    this.reaperProtocol = reaperProtocol;
     this.sessionId = options.sessionId;
     this.workspaceRoot = options.workspaceRoot;
     this.domainPath = options.domainPath;
@@ -161,15 +170,20 @@ export class KernelSession {
       const choice = options.driver ? undefined : resolveKernelDriver();
       const driver = options.driver ?? choice!.create();
       const supervisor = new ProcessSupervisor(domain, driver);
-      // Always recover: besides unfinished operations, this converges Runs a
-      // crashed launch left `running`. It must happen before our own Runs exist.
-      const report = await new RecoveryEngine(domain, driver).recover();
+      const [, reaperInfo, report] = await Promise.all([
+        probePlatformConfinement(),
+        driver.name === "reaper" ? probeReaperProtocol() : Promise.resolve(undefined),
+        // Always recover: besides unfinished operations, this converges Runs a
+        // crashed launch left `running`. It must happen before our own Runs exist.
+        new RecoveryEngine(domain, driver).recover(),
+      ]);
       const session = new KernelSession(
         options,
         domain,
         supervisor,
         report.recoveredOperations.length > 0 ? report : undefined,
         { name: driver.name, reason: choice?.reason ?? "injected" },
+        reaperInfo,
       );
       session.#registerTaskAndLaunchRun();
       return session;
@@ -286,14 +300,14 @@ export class KernelSession {
   enableConfinement(actor: string): string {
     this.#assertOpen();
     if (this.#confinement) return this.#confinement.driver;
-    const driver = createConfinementDriver();
-    if (!driver) {
-      throw new Error("write confinement needs sandbox-exec (macOS) or bubblewrap / srt (Linux); none is available");
+    const driverName = selectPreferredConfinementDriver();
+    if (!driverName) {
+      throw new Error("write confinement needs sandbox-exec (macOS) or landlock / bubblewrap / srt (Linux); none is available");
     }
     const capability = this.#issueWorkspaceCapability(actor);
-    this.#confinement = { driver: driver.name, capabilityId: capability.id, expiresAt: Date.parse(capability.expiresAt) };
-    this.recordFact(CONFINEMENT_EVENT, { enabled: true, driver: driver.name, capabilityId: capability.id, by: actor });
-    return driver.name;
+    this.#confinement = { driver: driverName, capabilityId: capability.id, expiresAt: Date.parse(capability.expiresAt) };
+    this.recordFact(CONFINEMENT_EVENT, { enabled: true, driver: driverName, capabilityId: capability.id, by: actor });
+    return driverName;
   }
 
   disableConfinement(actor: string): void {
@@ -374,15 +388,20 @@ export class KernelSession {
       ...(projection ? { onStreamChunk: projection.push } : {}),
       ...(confined ? { capabilityId: confined.capabilityId, confinement: confined.driver } : {}),
       ...(options.trackReads
-        ? { trackReads: { roots: [...options.trackReads.roots], ...(options.trackReads.statCaches ? { statCaches: options.trackReads.statCaches } : {}) } }
+        ? {
+          trackReads: {
+            roots: [...options.trackReads.roots],
+            mode: "auto" as const,
+            ...(options.trackReads.statCaches ? { statCaches: options.trackReads.statCaches } : {}),
+          },
+        }
         : {}),
     });
 
     const onAbort = (): void => {
-      this.#supervisor.cancelOperation(opId, termGraceMs).catch((err) => {
+      this.#supervisor.cancelOperation(opId, termGraceMs).catch((err: unknown) => {
         // not_found / already_completed are normal races when cancelled late.
-        if (err instanceof OperationNotActiveError
-          && (err.reason === "not_found" || err.reason === "already_completed")) {
+        if (isBenignCancelRace(err)) {
           return;
         }
         process.stderr.write(`xiocode: kernel cancelOperation failed for ${opId}: ${String(err)}\n`);
@@ -664,6 +683,13 @@ function withConfinementNote(result: ProcessRunResult, workspaceRoot: string): P
 function withQueueNote(result: ProcessRunResult, holder: LeaseHolder): ProcessRunResult {
   const note = `[kernel] queued behind ${holder.opId} (${holder.name}) for the workspace write lease`;
   return { ...result, stderr: result.stderr.length > 0 ? `${note}\n${result.stderr}` : note };
+}
+
+function isBenignCancelRace(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const record = err as { name?: unknown; reason?: unknown };
+  return record.name === "OperationNotActiveError"
+    && (record.reason === "not_found" || record.reason === "already_completed");
 }
 
 function realpathOr(value: string): string {

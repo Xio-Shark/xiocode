@@ -124,7 +124,7 @@ export function createBuiltinTools(options: BuiltinToolsOptions = {}): readonly 
     createReadTool(cwd, pathPolicy, readSet, fileShift, contextId),
     createWriteTool(cwd, pathPolicy, writeBackVerify, writeQueue, readSet, requireReadBeforeEdit, fileShift, contextId, onFileShift),
     createEditTool(cwd, pathPolicy, writeBackVerify, writeQueue, readSet, requireReadBeforeEdit, fileShift, contextId, onFileShift, searchOverride),
-    createBashTool(cwd, childEnv),
+    createBashTool(cwd, childEnv, pathPolicy, readSet),
     createJobsTool(cwd),
     createGrepTool(cwd, pathPolicy, searchOverride, grepOutline ? grepSeen : undefined),
     createGlobTool(cwd, pathPolicy, searchOverride),
@@ -150,7 +150,8 @@ function createReadTool(
       const requestedPath = String(params.path);
       const filePath = resolvePath(cwd, requestedPath);
       try {
-        const content = (await (await pathPolicy).readFile(requestedPath, id)).toString("utf8");
+        const policy = await pathPolicy;
+        const content = (await policy.readFile(requestedPath, id)).toString("utf8");
         const lines = content.split("\n");
         const offset = typeof params.offset === "number" && params.offset > 0 ? Math.floor(params.offset) : 1;
         const requestedLimit = typeof params.limit === "number" && params.limit > 0 ? Math.floor(params.limit) : undefined;
@@ -167,7 +168,14 @@ function createReadTool(
           requestedLimit === undefined && nextOffset !== undefined && nextOffset <= total
             ? `${numbered}\n\n[file has ${total} lines; showing ${offset}-${lastLine}. continue with offset=${nextOffset}]`
             : numbered;
-        await readSet.mark(filePath);
+        const isPartialSlice = offset > 1 || lastLine < total;
+        const symbols = isPartialSlice ? extractSliceSymbols(slice) : [];
+        await readSet.mark(filePath, {
+          workspaceRoot: policy.workspaceRoot,
+          startLine: offset,
+          endLine: Math.max(offset, lastLine),
+          ...(symbols.length > 0 ? { symbols } : {}),
+        });
         await fileShift?.markRead(contextId, filePath);
         return textResult(body);
       } catch (error) {
@@ -226,10 +234,17 @@ function createWriteTool(
                 `write blocked: path not read in this run before overwrite: ${filePath}`,
               );
             }
+            const drift = await readSet.validateMutation(filePath, {
+              workspaceRoot: policy.workspaceRoot,
+              mode: "write",
+            });
+            if (drift) {
+              return errorResult("write", formatMutationDriftError("write", drift));
+            }
           }
           const content = String(params.content ?? "");
           await policy.writeFileAtomic(requestedPath, content);
-          await readSet.mark(filePath);
+          await readSet.mark(filePath, { workspaceRoot: policy.workspaceRoot, kind: "write" });
           await noteFileShift(fileShift, contextId, onFileShift, filePath);
           if (!writeBackVerify) {
             return textResult(`wrote ${filePath}`);
@@ -291,6 +306,15 @@ function createEditTool(
               "edit",
               `edit blocked: path not read in this run before edit: ${filePath}`,
             );
+          }
+          if (requireReadBeforeEdit) {
+            const drift = await readSet.validateMutation(filePath, {
+              workspaceRoot: policy.workspaceRoot,
+              mode: "edit",
+            });
+            if (drift) {
+              return errorResult("edit", formatMutationDriftError("edit", drift));
+            }
           }
           const content = (await policy.readFile(requestedPath)).toString("utf8");
           const patchText = typeof params.patch === "string" ? params.patch : undefined;
@@ -377,7 +401,7 @@ async function finishEdit(
     // Non-blocking probe failure
   }
 
-  await readSet.mark(filePath);
+  await readSet.mark(filePath, { workspaceRoot: pathPolicy.workspaceRoot, kind: "write" });
   await noteFileShift(fileShift, contextId, onFileShift, filePath);
   if (!writeBackVerify) {
     return textResult(`edited ${filePath}${fuzzyNote}${blastNote}`);
@@ -484,7 +508,12 @@ function applyUnifiedPatch(content: string, patchText: string): PatchApplyResult
   return { ok: true, next: result };
 }
 
-function createBashTool(cwd: string, childEnv: NodeJS.ProcessEnv): ToolDefinition {
+function createBashTool(
+  cwd: string,
+  childEnv: NodeJS.ProcessEnv,
+  pathPolicy?: Promise<WorkspacePathPolicy>,
+  readSet?: FileReadSet,
+): ToolDefinition {
   return defineTool({
     name: "bash",
     description:
@@ -503,6 +532,16 @@ function createBashTool(cwd: string, childEnv: NodeJS.ProcessEnv): ToolDefinitio
         return startBackgroundJob(command, cwd, childEnv);
       }
       const result = await runCommand(command, cwd, ctx?.signal, childEnv, toolCallId);
+      let driftNote = "";
+      if (pathPolicy && readSet && readSet.size > 0) {
+        const policy = await pathPolicy.catch(() => undefined);
+        if (policy) {
+          const notices = await readSet.collectDriftNotices(policy.workspaceRoot);
+          if (notices.length > 0) {
+            driftNote = `\n\n${formatStaleReadNotices(notices)}`;
+          }
+        }
+      }
       // The stop note rides on the first line: a later length cap on tool results keeps the head, and an
       // exit code alone would read as the command's own failure.
       const status = `exit_code=${result.exitCode}${result.stoppedBy ? ` (${result.stoppedBy})` : ""}`;
@@ -510,13 +549,56 @@ function createBashTool(cwd: string, childEnv: NodeJS.ProcessEnv): ToolDefinitio
         ? "\nnote: processes this command left running were stopped when it ended; "
           + "to keep a server or watcher running, call bash with background: true."
         : "";
-      const body = `${status}${leftovers}\n\nstdout:\n${result.stdout}\n\nstderr:\n${result.stderr}`;
+      const body = `${status}${leftovers}\n\nstdout:\n${result.stdout}\n\nstderr:\n${result.stderr}${driftNote}`;
       if (result.exitCode !== 0) {
         return errorResult("bash", body);
       }
       return textResult(body);
     },
   });
+}
+
+const SLICE_SYMBOL_PATTERNS: readonly RegExp[] = [
+  /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/,
+  /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b/,
+  /^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\b/,
+  /^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\b/,
+  /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=/,
+  /^\s*def\s+([A-Za-z_][\w]*)\s*\(/,
+];
+
+function extractSliceSymbols(lines: readonly string[]): string[] {
+  const symbols = new Set<string>();
+  for (const line of lines) {
+    for (const pattern of SLICE_SYMBOL_PATTERNS) {
+      const match = pattern.exec(line);
+      if (match?.[1]) {
+        symbols.add(match[1]);
+        break;
+      }
+    }
+  }
+  return [...symbols];
+}
+
+function formatMutationDriftError(
+  tool: "edit" | "write",
+  drift: Readonly<{ path: string; expectedRev: string; currentRev: string; compactDiff?: string }>,
+): string {
+  const header = `${tool} blocked: file changed on disk since last read (${drift.path}: expected rev ${drift.expectedRev}, current rev ${drift.currentRev})`;
+  return drift.compactDiff ? `${header}\n\n${drift.compactDiff}` : header;
+}
+
+function formatStaleReadNotices(
+  notices: readonly Readonly<{ path: string; previousRev: string; currentRev: string; reason: string; compactDiff?: string }>[],
+): string {
+  const blocks = notices.map((notice) => {
+    const line = `- ${notice.path} (${notice.reason}: ${notice.previousRev} → ${notice.currentRev})`;
+    if (!notice.compactDiff) return line;
+    const indented = notice.compactDiff.split("\n").map((row) => `  ${row}`).join("\n");
+    return `${line}\n${indented}`;
+  });
+  return `[kernel session-view: previously read file(s) changed during command]\n${blocks.join("\n")}`;
 }
 
 async function startBackgroundJob(command: string, cwd: string, childEnv: NodeJS.ProcessEnv) {

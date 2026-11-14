@@ -106,13 +106,21 @@ export class RewindLedger {
 
   /** Records the point for a turn about to start; `messageCount` excludes the turn's prompt. */
   record(input: Readonly<{ messageCount: number; prompt: string; snapshotId?: string }>): void {
+    const promptHash = hash(input.prompt);
     const point: Point = {
       at: new Date().toISOString(),
       messageCount: input.messageCount,
-      promptHash: hash(input.prompt),
+      promptHash,
       ...(input.snapshotId ? { snapshotId: input.snapshotId } : {}),
     };
-    this.#journal?.recordFact(REWIND_POINT_FACT, { ...point });
+    // Stored as `inputDigest` in the kernel journal: `@xioflow/kernel` v2's
+    // EventEnvelope privacy filter strips keys matching `/prompt/i`.
+    this.#journal?.recordFact(REWIND_POINT_FACT, {
+      at: point.at,
+      messageCount: point.messageCount,
+      inputDigest: promptHash,
+      ...(point.snapshotId ? { snapshotId: point.snapshotId } : {}),
+    });
     this.#points.push(point);
     if (this.#points.length > MAX_POINTS) this.#points.splice(0, this.#points.length - MAX_POINTS);
   }
@@ -209,11 +217,16 @@ function replayJournal(journal: RewindJournal): Point[] {
       if (typeof p.keep === "number") points.splice(p.keep);
       continue;
     }
-    if (typeof p.messageCount !== "number" || typeof p.promptHash !== "string") continue;
+    const digest = typeof p.inputDigest === "string"
+      ? p.inputDigest
+      : typeof p.promptHash === "string"
+        ? p.promptHash
+        : undefined;
+    if (typeof p.messageCount !== "number" || !digest) continue;
     points.push({
       at: typeof p.at === "string" ? p.at : fact.timestamp,
       messageCount: p.messageCount,
-      promptHash: p.promptHash,
+      promptHash: digest,
       ...(typeof p.snapshotId === "string" ? { snapshotId: p.snapshotId } : {}),
     });
     if (points.length > MAX_POINTS) points.splice(0, points.length - MAX_POINTS);

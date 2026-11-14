@@ -238,7 +238,7 @@ export function registerKernelCommand(host: ExtensionHost, getSession: () => Ker
           : "";
         return `Adjudicated ${record.operationId}: ${record.verdict}.${residual}`;
       }
-      return formatKernelStatus(session);
+      return await formatKernelStatus(session);
     },
   });
   host.registerCommand("confine", {
@@ -279,13 +279,35 @@ export function setConfinement(session: KernelSession, on: boolean, env: NodeJS.
   ].join("\n");
 }
 
-function formatKernelStatus(session: KernelSession): string {
+async function formatKernelStatus(session: KernelSession): Promise<string> {
   const status = session.status();
   const indeterminate = status.operations.filter((op) => op.result?.status === "indeterminate");
+  let arbiterLine: string | undefined;
+  if (session.workspaceRoot) {
+    try {
+      const { inspectWorkspaceArbiter } = await import("./process/kernel-medium-bridge.ts");
+      const arbiter = await inspectWorkspaceArbiter(session.workspaceRoot);
+      if (arbiter.state === "live") {
+        arbiterLine = `arbiter: live (pid ${arbiter.pid}, clients=${arbiter.activeClients}, epoch=${arbiter.epoch})`;
+      } else if (arbiter.state === "stale") {
+        arbiterLine = `arbiter: stale manifest (pid ${arbiter.pid}; cleaned on next connect)`;
+      } else {
+        arbiterLine = "arbiter: on-demand (idle)";
+      }
+    } catch {
+      arbiterLine = undefined;
+    }
+  }
+  const protocolInfo = session.reaperProtocol;
+  const protocolLine = protocolInfo?.protocol
+    ? `protocol: ${protocolInfo.protocol} (scope=${protocolInfo.treeScope ?? "tracked_tree"}, vfs=${protocolInfo.vfsTracing ? "shim" : "atime"})`
+    : undefined;
   const lines = [
     `domain: ${session.domainPath}`,
     `driver: ${session.driver.name} (${session.driver.reason})`,
+    ...(protocolLine ? [protocolLine] : []),
     `confinement: ${session.confinement.enabled ? `on (${session.confinement.driver})` : "off (/confine on)"}`,
+    ...(arbiterLine ? [arbiterLine] : []),
     `run: ${session.currentRunId}  (runs: ${status.runs.length}, active: ${status.activeRuns.length})`,
     `operations: ${status.operations.length}, unfinished: ${status.unfinishedOperations.length}`,
     `leases: ${status.leases.length === 0 ? "none" : status.leases.map((lease) => `${lease.resourceId} ← ${session.describeOperation(lease.operationId)}`).join("; ")}`,
