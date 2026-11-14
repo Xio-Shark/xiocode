@@ -24,7 +24,7 @@
 - **实时 Token 成本度量**：终端状态栏与 Web 控制台统一按内置定价表（支持在 config.toml 中自定义覆盖）实时计算 Token 费用，未计价模型显式标注，使用成本清晰透明。
 - **双模操作界面**：全屏高密度终端 TUI（语法高亮、模糊搜索、命令面板、鼠标滚动支持），同时内置零依赖本地 Web 控制台（`xio web`），可视化审查工具调用链路与执行时间线。
 - **主动安全防护**：对破坏性 Shell 命令与敏感文件修改执行严格拦截与人工授权校验，保障工作区安全。
-- **内核化进程执行层**：受监督命令运行在可嵌入内核 [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow) 上——启动前登记进程意图、停止必须由驱动确认后才释放租约、逐流截断并落盘转储、崩溃后对遗留操作做残留判定。每个 prompt 对应一个内核 Run，direct 模式的 `/rollback` 基于内核快照，权限决策写入内核 journal（见 [ARCHITECTURE.md](./ARCHITECTURE.md)）。`XIOCODE_PROCESS_KERNEL=0` 可让命令改用内置 supervisor 执行。命令结束时会停掉它留下的进程；开发服务器和 watcher 作为内核监督的后台任务运行（`bash` 加 `background: true`，用 `jobs` 工具管理）。
+- **内核化进程执行层（xioflow v2 Medium）**：受监督命令运行在可嵌入内核 [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow) v2 LLM-OS Medium 上——启动前登记进程意图、停止必须由驱动确认后才释放租约、逐流截断并落盘转储、崩溃后对遗留操作做残留判定，并支持可选的工作区 UDS Micro-Arbiter（`connectWorkspace` / `xio-arbiter/1`）与 `xio-reaper/1` 协议内省。`SessionView`（`FileReadSet`）跨 `read` / `edit` / `write` / `bash` 提供因果防陈旧读取与 AST 符号切片 Early Cutoff；完成契约校验复用 `trackReads`（`mode: "auto"`）证据；系统写入隔离探测 macOS `sandbox-exec` 与 Linux `landlock` → `bubblewrap` → `srt`；direct 模式的 `/rollback` 基于内核快照，权限决策写入内核 journal（见 [ARCHITECTURE.md](./ARCHITECTURE.md)）。`XIOCODE_PROCESS_KERNEL=0` 可让命令改用内置 supervisor 执行。命令结束时会停掉它留下的进程；开发服务器和 watcher 作为内核监督的后台任务运行（`bash` 加 `background: true`，用 `jobs` 工具管理）。
 
 ---
 
@@ -125,9 +125,10 @@ theme = "light"   # groknight | light | claude | minimal | nord；/theme 会写�
 | `xio "任务描述"` | 单次执行指定任务，完成后退出 |
 | `xio resume` | 恢复上一次中断或退出的会话 |
 | `xio resume --prune` | 预览从未提问的旧会话；加 `--yes` 确认删除，跳过有 worktree 或正在使用的会话 |
-| `xio web` | 启动本地 Web 控制台 (`http://localhost:3080`；被占用时顺延到空闲端口，`--strict-port` 则直接失败) |
-| `xio doctor` | 一键诊断系统环境、Node 版本、配置及 API 连通性 |
+| `xio web` | 启动本地 ink/paper/ember 主题 Web 运行日志控制台（`http://localhost:3080`；被占用时顺延到空闲端口，`--strict-port` 则直接失败；支持实时切换模型/思考深度、归档开关与内核状态徽章） |
+| `xio doctor` | 一键诊断 Node、`@xioflow/kernel` 驱动与写入隔离、配置、终端配色及 API 连通性（`--offline` 跳过联网探测） |
 | `xio models` | 查看模型目录、内置单价、每个模型走的接口、配置状态，以及网关已下线的模型（`[offline]`；`--refresh` 更新已保存的列表） |
+| `xio kernel` | 查看执行域状态（`status [--all]`）、管理工作区 UDS Micro-Arbiter（`arbiter [--ensure\|--shutdown]`）或裁决未决操作（`adjudicate <opId>`） |
 
 ### 会话内指令 (Slash Commands)
 | 命令 | 说明 |

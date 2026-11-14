@@ -5,9 +5,9 @@
 > 这里此前是一份内核规范的旧拷贝（四协议、八契约、`stopped: boolean`、`accurateStartTime`），
 > 与 0.2.0 起的实际 API 不一致，已删除，避免出现第二份真相源。
 
-依赖版本：`@xioflow/kernel` 0.8.0。代码入口：`src/runtime/process/`（内核会话与进程执行）、
-`src/runtime/kernel-binding.ts`（会话层接线）、`extensions/xio-sandbox/src/direct-gate.ts`（回滚）、
-`extensions/xio-hygiene/src/kernel-stdio-transport.ts`（MCP）。
+依赖版本：`@xioflow/kernel`（本地 `file:../xioflow`，v2 LLM-OS Medium `<=15` 根导出符号契约）。代码入口：`src/runtime/process/`（内核会话、进程执行与 `kernel-medium-bridge.ts` 媒介桥接）、
+`src/runtime/file-read-set.ts`（`SessionView` 因果读集与 Early Cutoff）、`src/runtime/kernel-binding.ts`（会话层接线）、
+`extensions/xio-sandbox/src/direct-gate.ts`（回滚）、`extensions/xio-hygiene/src/kernel-stdio-transport.ts`（MCP）。
 
 ---
 
@@ -19,7 +19,9 @@
 | 一次启动 | launch Run | turn 之外的操作（MCP service、斜杠命令触发的进程）归它；退出时收尾 |
 | 一次用户 prompt（turn） | 一个 Run | `beginTurn` / `endTurn`，按完成协议上报 succeeded / failed / cancelled |
 | done-contract 结论 | `XIOCODE_ACCEPTANCE` journal 事实 | 验收失败让 Run 记为 failed，执行事实与业务验收分开 |
-| done-contract 每条命令的结果 | 带读集证据的 process Operation + `XIOCODE_EVIDENCE` journal 事实（命令指纹 → opId、是否通过） | 命令以 `trackReads` 运行。下次验收前先问内核这份结果是否还有效：上次通过且证据为 `fresh` 就沿用、不重跑；`stale` / `unknown` 都重跑。结论旁的说明由 harness 渲染（`onEvidence`），不进模型上下文。Python 运行器会把字节码缓存指到空目录并声明已排除 stat 缓存；其他命令只有在工作区完全没变时才会沿用 |
+| done-contract 每条命令的结果 | 带读集证据的 process Operation + `XIOCODE_EVIDENCE` journal 事实（命令指纹 → opId、是否通过） | 命令以 `trackReads: { mode: "auto" }` 运行（优先内核原生 VFS 追踪，回退 `atime`）。下次验收前先问内核这份结果是否还有效：上次通过且证据为 `fresh` 就沿用、不重跑；`stale` / `unknown` 都重跑。结论旁的说明由 harness 渲染（`onEvidence`），不进模型上下文。Python 运行器会把字节码缓存指到空目录并声明已排除 stat 缓存；其他命令只有在工作区完全没变时才会沿用 |
+| 内置 `read` / `edit` / `write` / `bash` 的文件因果守卫 | `SessionView`（`src/runtime/file-read-set.ts`） | `read` 记录文件版本快照与局部切片顶层符号；`edit` 校验外部脏改（启用注释剥离与 Symbol-Slice Early Cutoff，不重叠的外部改动直接放行），冲突时返回紧凑 `compactDiff` 与 `Fix:` 指引；`write` 整文件覆盖要求精确版本一致防静默丢改动；`bash` 结束后输出一次性紧凑漂移提示 |
+| 跨进程共享工作区仲裁 | `connectWorkspace` / `WorkspaceArbiterClient`（`xio-arbiter/1`） | 按需驻留的 UDS Micro-Arbiter（`xio kernel arbiter [--ensure|--shutdown]` 与 `/kernel` 可查看状态） |
 | 一条受监督命令 | 一个 process Operation | bash、done-contract、搜索后端、plan dispatch、sandbox 的 git 调用 |
 | 一个 MCP stdio server | 一个 service Operation（`svc-…#n`） | `restart: never`；journal 里只记命令形状，不记 env / 参数值 |
 | 一次权限决策 | `XIOCODE_AUTHORIZATION` journal 事实 | 主语只存指纹；带 toolCallId，可与随后的操作对上 |
@@ -66,7 +68,7 @@ direct 模式的回滚结果如实呈现内核结论：`restored` / `partial`（
 快照不含被忽略文件；自检查点以来若有未受写入限制的命令运行（`outOfScopeEffects: possible`），会提示工作区外可能留有副作用。
 写入限制默认关闭（它会让写 `/tmp`、`~/.npm` 等缓存的工具失败），用 `/confine on` 或 `XIOCODE_KERNEL_CONFINE=1` 开启：
 - 会话签发一个只覆盖工作区的 capability（写根 = 工作区，排他资源 = 工作区写租约，12h 到期前自动续签），此后每条命令（读型也算）
-  都带 `capabilityId` 并在平台驱动（macOS `sandbox-exec`，Linux `bubblewrap` / `srt`）下运行；cwd 在工作区外的命令直接拒绝、不启动；
+  都带 `capabilityId` 并在平台驱动（macOS `sandbox-exec`，Linux `landlock` / `bubblewrap` / `srt`，按该优先级探测）下运行；cwd 在工作区外的命令直接拒绝、不启动；
 - 受限命令失败且 stderr 像沙箱拒绝时，结果末尾说明原因（失败本身原样保留）；开关写 `XIOCODE_CONFINEMENT` journal 事实；
 - 回滚只有在内核给出 `coverage: complete` 时才说"内核担保完整回滚"；仍在运行的未受限操作（如 MCP server，service 尚不支持受限）
   会让内核（≥ 0.5.1）退化为 `declared_roots`；`XIOCODE_PROCESS_KERNEL=0` 时命令绕过内核，`/confine on` 拒绝开启，回滚也从不担保。

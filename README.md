@@ -25,7 +25,7 @@
 - **Dual Interface Modes**: Full-featured terminal TUI with syntax highlighting, fuzzy search, and command palette, alongside a zero-dependency local Web console (`xio web`) for visual timeline inspections.
 - **Built-in Execution Guardrails**: Intercepts destructive shell commands and unsafe file mutations, requiring explicit user authorization before execution.
 - **Ordered Browser Actions over MCP**: MCP browser tools from one driver (e.g. Playwright) share a serial queue, so a whole `navigate → click → type` sequence runs in one model round trip instead of racing in parallel. Setup, measured costs, and the extension-bridge login path: [docs/browser-mcp.md](./docs/browser-mcp.md).
-- **Kernel-Backed Process Layer**: supervised commands run on the embeddable [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow) — process intent recorded before spawn, stop confirmed by the driver before leases are released, per-stream truncation with spill artifacts, and crash-recovery adjudication of what a previous process left behind. Each prompt is a kernel run, direct-mode `/rollback` uses kernel snapshots, and approvals are journaled (see [ARCHITECTURE.md](./ARCHITECTURE.md)). Set `XIOCODE_PROCESS_KERNEL=0` to execute commands on the built-in supervisor instead. Processes a command leaves running are stopped when it ends; dev servers and watchers run as kernel-supervised background jobs (`bash` with `background: true`, managed with the `jobs` tool).
+- **Kernel-Backed Process Layer (xioflow v2 Medium)**: supervised commands run on the embeddable [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow) v2 LLM-OS Medium — process intent recorded before spawn, stop confirmed by the driver before leases are released, per-stream truncation with spill artifacts, crash-recovery adjudication, and optional workspace UDS Micro-Arbiter (`connectWorkspace` / `xio-arbiter/1`) with `xio-reaper/1` protocol introspection. `SessionView` (`FileReadSet`) adds causal stale-read protection and AST symbol-slice Early Cutoff across `read` / `edit` / `write` / `bash`, done-contract checks reuse `trackReads` (`mode: "auto"`) evidence, OS write confinement probes `sandbox-exec` (macOS) and `landlock` → `bubblewrap` → `srt` (Linux), direct-mode `/rollback` uses kernel snapshots, and approvals are journaled (see [ARCHITECTURE.md](./ARCHITECTURE.md)). Set `XIOCODE_PROCESS_KERNEL=0` to execute commands on the built-in supervisor instead. Processes a command leaves running are stopped when it ends; dev servers and watchers run as kernel-supervised background jobs (`bash` with `background: true`, managed with the `jobs` tool).
 
 ---
 
@@ -126,9 +126,10 @@ Approvals list their choices (allow once, allow for the session where it is safe
 | `xio "task description"` | Execute a one-shot task and exit upon completion |
 | `xio resume` | Resume the most recent active or interrupted session |
 | `xio resume --prune` | Preview old sessions without a prompt; add `--yes` to delete, skipping worktrees and active sessions |
-| `xio web` | Launch the local web timeline console (`http://localhost:3080`; the next free port if busy, `--strict-port` to refuse) |
-| `xio doctor` | Diagnose environment, configuration, and API connectivity |
+| `xio web` | Launch the local ink/paper/ember web run-log console (`http://localhost:3080`; next free port if busy, `--strict-port` to refuse; live model/effort switching, archive toggle, and kernel badge) |
+| `xio doctor` | Diagnose Node, `@xioflow/kernel` driver & confinement, configuration, terminal theme, and API connectivity (`--offline` skips probes) |
 | `xio models` | Display provider/model ids, unit pricing, the endpoint each model is called on, configuration status, and models the provider no longer lists (`[offline]`; `--refresh` updates the saved lists) |
+| `xio kernel` | Inspect execution domains (`status [--all]`), manage the workspace UDS Micro-Arbiter (`arbiter [--ensure\|--shutdown]`), or adjudicate indeterminate operations (`adjudicate <opId>`) |
 
 ### In-Session Slash Commands
 | Command | Description |
