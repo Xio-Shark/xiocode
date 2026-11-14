@@ -102,7 +102,7 @@ export function WelcomePanel(props: Readonly<{
           const prompt = session.firstPrompt.replace(/\s+/g, " ").trim();
           return h(Text, { key: session.id, wrap: "truncate-end" },
             h(Text, { color: theme.muted }, `  ${age}  `),
-            truncateToDisplayWidth(prompt, Math.max(8, budget - displayWidth(age) - 4)));
+            h(Text, { color: theme.brand }, truncateToDisplayWidth(prompt, Math.max(8, budget - displayWidth(age) - 4))));
         }))
       : null);
 }

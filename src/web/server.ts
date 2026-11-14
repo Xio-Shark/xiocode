@@ -244,6 +244,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<We
           activeSessionId: agentHost.activeSessionId,
           permissionMode: agentHost.permissionMode ?? "auto",
           pricing: priceCatalogSummary() ?? null,
+          kernel: await readKernelStatusSummary(env),
         }));
         return;
       }
@@ -985,6 +986,56 @@ async function readDefaultModel(env: NodeJS.ProcessEnv, cwd: string): Promise<{ 
   return general.defaultProvider && general.defaultModel
     ? { provider: general.defaultProvider, id: general.defaultModel }
     : undefined;
+}
+
+export type WebKernelStatus = Readonly<{
+  driver: string;
+  protocol: string | null;
+  treeScope: string | null;
+  vfs: "shim" | "atime" | null;
+  confinement: readonly string[];
+}>;
+
+const kernelSummaryCache = new Map<string, Promise<WebKernelStatus | null>>();
+
+function readKernelStatusSummary(env: NodeJS.ProcessEnv): Promise<WebKernelStatus | null> {
+  if (env.XIOCODE_PROCESS_KERNEL === "0" || process.platform === "win32") {
+    return Promise.resolve(null);
+  }
+  const [majorRaw, minorRaw] = process.versions.node.split(".");
+  const major = Number(majorRaw);
+  const minor = Number(minorRaw);
+  if (!(major > 22 || (major === 22 && minor >= 13))) {
+    return Promise.resolve(null);
+  }
+  const key = `${env.XIOCODE_KERNEL_DRIVER ?? "auto"}::${env.PATH ?? ""}`;
+  let pending = kernelSummaryCache.get(key);
+  if (!pending) {
+    pending = (async (): Promise<WebKernelStatus | null> => {
+      try {
+        const [{ resolveKernelDriver }, { probePlatformConfinement, probeReaperProtocol }] = await Promise.all([
+          import("../runtime/process/kernel-driver.ts"),
+          import("../runtime/process/kernel-medium-bridge.ts"),
+        ]);
+        const choice = resolveKernelDriver(env);
+        const [confinement, reaper] = await Promise.all([
+          probePlatformConfinement(env),
+          choice.name === "reaper" ? probeReaperProtocol() : Promise.resolve(undefined),
+        ]);
+        return {
+          driver: choice.name,
+          protocol: reaper?.protocol ?? null,
+          treeScope: reaper?.treeScope ?? null,
+          vfs: reaper ? (reaper.vfsTracing ? "shim" : "atime") : null,
+          confinement,
+        };
+      } catch {
+        return null;
+      }
+    })();
+    kernelSummaryCache.set(key, pending);
+  }
+  return pending;
 }
 
 async function listMcpServers(env: NodeJS.ProcessEnv, cwd: string): Promise<{ name: string; transport: string; source: string }[]> {

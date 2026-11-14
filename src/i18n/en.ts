@@ -302,6 +302,7 @@ export const en: Messages = {
   "web.jumpBottom": "Back to bottom",
   "web.turnsSteps": "0 turns · 0 steps",
   "web.toolCallsZero": "0 tool calls",
+  "web.kernelStatusTitle": "@xioflow/kernel medium ({detail})",
   "web.searchTrajectoryHint": "Search tools, arguments or output",
   "web.searchTrajectory": "Search the trajectory",
   "web.timeline": "Timeline",

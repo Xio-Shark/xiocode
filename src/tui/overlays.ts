@@ -90,10 +90,11 @@ export function TranscriptViewerOverlay(props: Readonly<{
   return h(Box, {
     flexDirection: "column",
     borderStyle: "round",
+    borderColor: props.block.error ? theme.error : theme.muted,
     paddingX: 1,
     marginY: 1,
   },
-    h(Text, { bold: true }, t("viewer.title", { position, title })),
+    h(Text, { bold: true, color: props.block.error ? theme.error : theme.brand }, t("viewer.title", { position, title })),
     h(Text, { color: theme.muted }, t("viewer.keys")),
     window.indicator
       ? h(Text, { color: theme.muted }, window.indicator)
@@ -631,12 +632,12 @@ export function ConfirmView(props: Readonly<{
   ];
 
   return h(Box, { flexDirection: "column", flexGrow: 1 },
-    h(Text, { bold: true },
+    h(Text, { bold: true, color: theme.brand },
       stripAnswerHint(confirm.question),
       confirm.scope ? h(Text, { color: theme.muted }, `  [${confirm.scope}]`) : null,
     ),
     visible.length > 0
-      ? h(Box, { flexDirection: "column", borderStyle: "single", borderColor: theme.muted },
+      ? h(Box, { flexDirection: "column", borderStyle: "round", borderColor: theme.muted, paddingX: 1 },
         ...visible.map((line, index) => h(DiffLine, { key: `${scroll + index}-${line.rawText}`, line })))
       : null,
     maxScroll > 0

@@ -210,6 +210,12 @@ describe("Web Console & Server", () => {
     const statusData = await statusRes.json();
     expect(statusData.status).toBe("ok");
     expect(statusData.version).toBeDefined();
+    if (process.platform !== "win32") {
+      expect(statusData.kernel).toMatchObject({
+        driver: expect.any(String),
+        confinement: expect.any(Array),
+      });
+    }
 
     // 2b. Test GET /api/events (SSE)
     const eventsRes = await fetch(`${handle.url}/api/events`);

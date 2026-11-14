@@ -8,7 +8,7 @@
  * Change a value here and both front ends change.
  *
  * Every foreground value keeps text contrast ≥ 4.5:1 on its scheme's `bg`
- * (checked in tokens.test.ts). The accent is the shark-fin blue of the XIO mark.
+ * (checked in tokens.test.ts). The accent is warm ember across both front ends.
  */
 
 export type SchemeColor = Readonly<{ light: string; dark: string }>;

@@ -69,7 +69,7 @@ export type Theme = Readonly<{
   }>;
 }>;
 
-/** Brand dark palette: neutral slate base, shark-fin blue accent (tokens.ts `dark`). */
+/** Brand dark palette: deep-water ink base, warm ember accent (tokens.ts `dark`). */
 const GROKNIGHT: Theme = {
   brand: brand("dark", "text"),
   accent: brand("dark", "accent"),
@@ -169,7 +169,7 @@ const NORD: Theme = {
 const LIGHT: Theme = {
   brand: brand("light", "text"),
   accent: brand("light", "accent"),
-  userBar: "#f1f5f9",
+  userBar: "#ebe3d3",
   tool: brand("light", "warn"),
   think: brand("light", "muted"),
   explore: "#0f766e",
@@ -180,8 +180,8 @@ const LIGHT: Theme = {
   diffDel: brand("light", "diffDel"),
   muted: brand("light", "muted"),
   faint: false,
-  shark: "#475569",
-  sharkEyeBg: "#f8fafc",
+  shark: "#2c2924",
+  sharkEyeBg: "#f5efe3",
   pathMax: 42,
   toolDetailMax: 72,
   slashNameWidth: 16,

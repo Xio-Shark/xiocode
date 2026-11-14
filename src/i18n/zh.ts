@@ -300,6 +300,7 @@ export const zh = {
   "web.jumpBottom": "回到底部",
   "web.turnsSteps": "0 轮 · 0 步",
   "web.toolCallsZero": "0 次工具调用",
+  "web.kernelStatusTitle": "@xioflow/kernel 监督媒介（{detail}）",
   "web.searchTrajectoryHint": "搜索工具、参数或输出",
   "web.searchTrajectory": "搜索轨迹",
   "web.timeline": "时间线",

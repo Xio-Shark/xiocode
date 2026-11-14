@@ -319,6 +319,24 @@ async function fetchStatus() {
     reflectPermissionMode(data.permissionMode || "auto");
     $("meta-session-cwd").textContent = workspaceName || "—";
     $("meta-session-cwd").title = data.cwd || "";
+    const kernelNode = $("meta-kernel-info");
+    if (kernelNode) {
+      const k = data.kernel;
+      if (k && k.driver) {
+        const label = k.protocol ? k.driver + " · " + k.protocol : k.driver;
+        const detail = [
+          label,
+          k.treeScope || null,
+          k.vfs ? "vfs:" + k.vfs : null,
+          Array.isArray(k.confinement) && k.confinement.length ? k.confinement[0] : null,
+        ].filter(Boolean).join(" · ");
+        $("meta-kernel-text").textContent = label;
+        kernelNode.title = t("web.kernelStatusTitle", { detail });
+        kernelNode.hidden = false;
+      } else {
+        kernelNode.hidden = true;
+      }
+    }
   } catch (err) {
     showToast(t("web.statusReadFailed", { error: err.message }), "error");
   }
