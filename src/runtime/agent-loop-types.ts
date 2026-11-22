@@ -25,6 +25,8 @@ export type AgentLoopOptions = Readonly<{
   systemPrompt?: string;
   maxTurns?: number;
   doneContract?: DoneContract;
+  /** Optional lazy contract resolver evaluated once a non-cancelled primary segment finishes. */
+  resolveDoneContract?: (progress: SegmentResult) => Promise<DoneContract | undefined> | DoneContract | undefined;
   /** Scrubbed env for done-contract verifier children. */
   doneContractEnv?: NodeJS.ProcessEnv;
   /**

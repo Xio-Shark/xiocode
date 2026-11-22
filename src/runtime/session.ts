@@ -33,6 +33,7 @@ import {
   registerRollbackCommand,
 } from "./session-lifecycle.ts";
 import { ImmunityStore, resolveRepoId } from "./immunity/index.ts";
+import { registerRailBridge } from "./rail-bridge.ts";
 import { FileReadSet } from "./file-read-set.ts";
 import { FileShiftRegistry, type FileShiftInfo } from "./file-shift.ts";
 import { FileWriteQueue } from "./file-write-queue.ts";
@@ -580,8 +581,34 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
     handler: async () => "/regress has been superseded by the zero-friction /immunity system, which automatically distills failure rules upon /rollback and ! hard steer. Use /immunity to inspect.",
   });
 
+  const railBridge = allowsProjectResources(projectTrust.decision)
+    ? registerRailBridge({
+        host,
+        workspaceRoot,
+        sessionId: sessionEventId,
+        env,
+        childEnv,
+        sink,
+      })
+    : undefined;
+
   const repoId = resolveRepoId(cwd);
-  const immunityStore = new ImmunityStore();
+  const immunityStore = new ImmunityStore({
+    ...(railBridge
+      ? {
+          onRuleRecorded: async (rule) => {
+            try {
+              await railBridge.recordImmunityLesson(rule);
+            } catch (error) {
+              sink.notify?.(
+                `[rail] failed to mirror immunity lesson: ${error instanceof Error ? error.message : String(error)}`,
+                "warning",
+              );
+            }
+          },
+        }
+      : {}),
+  });
 
   host.registerCommand("immunity", {
     description: "Inspect or reset project negative immunity constraints (/immunity [clear]).",
@@ -736,6 +763,9 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
       maxTurns: options.maxTurns ?? options.runtimeConfig.general.maxTurns,
       repeatToolLimit: options.runtimeConfig.general.repeatToolLimit,
       doneContract: toDoneContract(verify),
+      ...(railBridge
+        ? { resolveDoneContract: (progress) => railBridge.resolveDoneContract(progress) }
+        : {}),
       doneContractEnv: childEnv,
       redactOutbound: (value) => secretEnvironment.redactProjection(value),
       verify,
@@ -1204,7 +1234,7 @@ async function runRepl(session: PreparedSession): Promise<number> {
         return 0;
       }
       if (line === "/help") {
-        output.write("Commands: /help /compact /connect /model /thinking /permission /plan /regress /status /merge /rollback /sandbox /exit\nSlash commands map to registered extension commands when available.\nShift+Tab cycles permission (auto|full|strict) in the Ink TUI.\n");
+        output.write("Commands: /help /compact /connect /model /thinking /permission /plan /rail /regress /status /merge /rollback /sandbox /exit\nSlash commands map to registered extension commands when available.\nShift+Tab cycles permission (auto|full|strict) in the Ink TUI.\n");
         continue;
       }
       if (line.startsWith("/")) {

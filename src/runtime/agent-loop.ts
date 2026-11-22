@@ -338,10 +338,14 @@ async function runSegments(
 ): Promise<LoopProgress> {
   const guard = createRepeatToolGuard(budget.repeatToolLimit);
   const primary = await runUntilIdle(messages, options, budget.maxTurns, guard, budget.toolCollector);
-  if (primary.cancelled || !options.doneContract) {
+  if (primary.cancelled) {
     return primary;
   }
-  const firstCheck = await runDoneContract(options.doneContract, {
+  const activeContract = options.doneContract ?? await options.resolveDoneContract?.(primary);
+  if (!activeContract) {
+    return primary;
+  }
+  const firstCheck = await runDoneContract(activeContract, {
     env: options.doneContractEnv,
   });
   const repairBudget = Math.min(budget.repairTurns, budget.maxTurns - primary.turns);
@@ -362,7 +366,7 @@ async function runSegments(
     toolResults: budget.toolCollector.results,
     doneContract: repair.cancelled
       ? firstCheck
-      : await runDoneContract(options.doneContract, { env: options.doneContractEnv }),
+      : await runDoneContract(activeContract, { env: options.doneContractEnv }),
   };
 }
 

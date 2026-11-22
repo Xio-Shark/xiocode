@@ -26,6 +26,7 @@ import {
   resolveProcessBackend,
 } from "../../../src/runtime/process/index.ts";
 import { KernelStdioTransport } from "./kernel-stdio-transport.ts";
+import { detectRail } from "../../../src/runtime/rail-bridge.ts";
 
 /** Prefer package.json over a hardcoded wire version so MCP identify stays in sync with releases. */
 function readXioPackageVersion(): string {
@@ -155,6 +156,8 @@ export type LoadMcpConfigsOptions = Readonly<{
   config: McpConfig;
   /** When false, skip project `.mcp.json` (user Claude/Cursor + config.toml still load). */
   includeProject?: boolean;
+  /** Environment override for rail auto-discovery (defaults to process.env). */
+  env?: NodeJS.ProcessEnv;
   warn?: (message: string) => void;
 }>;
 
@@ -308,6 +311,25 @@ export async function loadMcpConfigs(options: LoadMcpConfigsOptions): Promise<Lo
       }
       return asRecord(root.mcpServers) ?? asRecord(root.servers);
     });
+
+    if (!merged.has("rail")) {
+      const railEnv = options.env ?? process.env;
+      const rail = detectRail(cwd, railEnv, home);
+      if (rail) {
+        merged.set("rail", {
+          name: "rail",
+          spec: {
+            transport: "stdio",
+            command: rail.bin,
+            args: ["mcp", "--cwd", rail.root],
+            cwd: rail.root,
+            ...(railEnv.RAIL_HOME ? { env: { RAIL_HOME: railEnv.RAIL_HOME } } : {}),
+          },
+          source: "project",
+          sourcePath: path.join(rail.root, ".rail", "config.json"),
+        });
+      }
+    }
   }
 
   if (config.servers) {

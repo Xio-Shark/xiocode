@@ -15,15 +15,18 @@ import type { ImmunityFileFormat, ImmunityRule } from "./types.ts";
 export type ImmunityStoreOptions = Readonly<{
   baseDir?: string;
   maxRulesPerRepo?: number;
+  onRuleRecorded?: (rule: ImmunityRule) => Promise<void> | void;
 }>;
 
 export class ImmunityStore {
   private readonly baseDir: string;
   private readonly maxRules: number;
+  private readonly onRuleRecorded?: (rule: ImmunityRule) => Promise<void> | void;
 
   constructor(options: ImmunityStoreOptions = {}) {
     this.baseDir = options.baseDir ?? path.join(os.homedir(), ".xiocode", "immunity");
     this.maxRules = options.maxRulesPerRepo ?? 10;
+    this.onRuleRecorded = options.onRuleRecorded;
   }
 
   private getFilePath(repoId: string): string {
@@ -60,6 +63,7 @@ export class ImmunityStore {
     await writePrivateFileAtomic(filePath, JSON.stringify(payload, null, 2), {
       durable: true,
     });
+    await this.onRuleRecorded?.(newRule);
     return updated;
   }
 

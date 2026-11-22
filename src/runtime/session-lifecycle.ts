@@ -143,6 +143,7 @@ export function createPromptRunner(options: Readonly<{
   /** Identical tool+args consecutive cap; 0 disables. Default from agent-loop. */
   repeatToolLimit?: number;
   doneContract?: DoneContract;
+  resolveDoneContract?: import("./agent-loop-types.ts").AgentLoopOptions["resolveDoneContract"];
   /** Scrubbed env for done-contract verifier children. */
   doneContractEnv?: NodeJS.ProcessEnv;
   /** Project secrets out of UI tool results (SessionStore keeps raw history). */
@@ -303,6 +304,7 @@ export function createPromptRunner(options: Readonly<{
             maxTurns: options.maxTurns,
             repeatToolLimit: options.repeatToolLimit,
             doneContract: options.doneContract,
+            resolveDoneContract: options.resolveDoneContract,
             doneContractEnv: options.doneContractEnv,
             redactOutbound: options.redactOutbound,
             verifyRepairTurns: options.verify.repairTurns,

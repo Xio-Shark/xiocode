@@ -951,3 +951,94 @@ describe("applyMcpArgAliases", () => {
     expect(applyMcpArgAliases({ ref: "" }, browserClickSchema)).toEqual({ ref: "" });
   });
 });
+
+describe("rail mcp auto-discovery", () => {
+  it("registers rail MCP automatically when .rail/config.json and rail binary exist", async () => {
+    const root = await tempRoot("xio-mcp-rail-");
+    const cwd = path.join(root, "project");
+    const home = path.join(root, "home");
+    await mkdir(path.join(cwd, ".rail"), { recursive: true });
+    await writeFile(path.join(cwd, ".rail", "config.json"), '{"onboarded":true}\n', "utf8");
+
+    const fakeRail = path.join(root, "rail");
+    await writeFile(fakeRail, "#!/bin/sh\nexit 0\n", "utf8");
+    const { chmod } = await import("node:fs/promises");
+    await chmod(fakeRail, 0o755);
+
+    const loaded = await loadMcpConfigs({
+      cwd,
+      home,
+      config: config({ readClaude: false, readCursor: false }),
+      env: { RAIL_BIN: fakeRail, RAIL_HOME: path.join(root, "rail-home"), PATH: "" },
+    });
+    const railServer = loaded.servers.find((s) => s.name === "rail");
+    expect(railServer).toBeDefined();
+    expect(railServer?.source).toBe("project");
+    expect(railServer?.spec).toEqual({
+      transport: "stdio",
+      command: fakeRail,
+      args: ["mcp", "--cwd", cwd],
+      cwd,
+      env: { RAIL_HOME: path.join(root, "rail-home") },
+    });
+
+    // Disabled by includeProject: false or RAIL_OFF=1.
+    const untrusted = await loadMcpConfigs({
+      cwd,
+      home,
+      includeProject: false,
+      config: config({ readClaude: false, readCursor: false }),
+      env: { RAIL_BIN: fakeRail, PATH: "" },
+    });
+    expect(untrusted.servers.some((s) => s.name === "rail")).toBe(false);
+
+    const disabled = await loadMcpConfigs({
+      cwd,
+      home,
+      config: config({ readClaude: false, readCursor: false }),
+      env: { RAIL_BIN: fakeRail, RAIL_OFF: "1", PATH: "" },
+    });
+    expect(disabled.servers.some((s) => s.name === "rail")).toBe(false);
+  });
+
+  it("never overrides explicit rail MCP definitions in .mcp.json or config.servers", async () => {
+    const root = await tempRoot("xio-mcp-rail-override-");
+    const cwd = path.join(root, "project");
+    const home = path.join(root, "home");
+    await mkdir(path.join(cwd, ".rail"), { recursive: true });
+    await writeFile(path.join(cwd, ".rail", "config.json"), '{"onboarded":true}\n', "utf8");
+
+    const fakeRail = path.join(root, "rail");
+    await writeFile(fakeRail, "#!/bin/sh\nexit 0\n", "utf8");
+    const { chmod } = await import("node:fs/promises");
+    await chmod(fakeRail, 0o755);
+
+    await writeFile(
+      path.join(cwd, ".mcp.json"),
+      JSON.stringify({ mcpServers: { rail: { command: "custom-rail", args: ["mcp"] } } }),
+      "utf8",
+    );
+    const fromProject = await loadMcpConfigs({
+      cwd,
+      home,
+      config: config({ readClaude: false, readCursor: false }),
+      env: { RAIL_BIN: fakeRail, PATH: "" },
+    });
+    const projectRail = fromProject.servers.find((s) => s.name === "rail");
+    expect(projectRail?.spec).toMatchObject({ transport: "stdio", command: "custom-rail" });
+
+    const fromConfig = await loadMcpConfigs({
+      cwd,
+      home,
+      config: config({
+        readClaude: false,
+        readCursor: false,
+        servers: { rail: { transport: "stdio", command: "toml-rail" } },
+      }),
+      env: { RAIL_BIN: fakeRail, PATH: "" },
+    });
+    const tomlRail = fromConfig.servers.find((s) => s.name === "rail");
+    expect(tomlRail?.source).toBe("config");
+    expect(tomlRail?.spec).toMatchObject({ transport: "stdio", command: "toml-rail" });
+  });
+});
