@@ -135,6 +135,39 @@ describe("runParallelEdit", () => {
     expect(read(root, "b.txt")).toBe("b.txt v0\n");
     expect(fs.readdirSync(path.join(kernel.domainPath, "forks"))).toEqual([]);
   });
+
+  it("shares one base snapshot across concurrent workers and prunes it after the batch", async () => {
+    const { kernel, root } = await repo();
+    const seenBaseSnapshotOpts: Array<string | undefined> = [];
+    const port: Parameters<typeof runParallelEdit>[1] = {
+      beginTransaction: (name, options) => {
+        seenBaseSnapshotOpts.push(options?.baseSnapshotId);
+        return kernel.beginTransaction(name, options);
+      },
+      commitTransaction: (txId, baseSnapshotId, options, keepBaseSnapshot) =>
+        kernel.commitTransaction(txId, baseSnapshotId, options, keepBaseSnapshot),
+      abortTransaction: (txId, baseSnapshotId, reason, keepBaseSnapshot) =>
+        kernel.abortTransaction(txId, baseSnapshotId, reason, keepBaseSnapshot),
+      pruneSnapshots: (ids) => kernel.pruneSnapshots(ids),
+    };
+
+    const reports = await runParallelEdit(
+      [{ name: "A", instruction: "edit a" }, { name: "B", instruction: "edit b" }],
+      port,
+      scripted({
+        A: { act: (fork) => fs.writeFileSync(path.join(fork, "a.txt"), "shared-a\n") },
+        B: { act: (fork) => fs.writeFileSync(path.join(fork, "b.txt"), "shared-b\n") },
+      }),
+    );
+
+    expect(reports.map((r) => r.status)).toEqual(["committed", "committed"]);
+    expect(seenBaseSnapshotOpts).toHaveLength(2);
+    expect(seenBaseSnapshotOpts[0]).toBeUndefined();
+    expect(seenBaseSnapshotOpts[1]).toBeDefined();
+    expect(kernel.listSnapshotIds()).toEqual([]);
+    expect(read(root, "a.txt")).toBe("shared-a\n");
+    expect(read(root, "b.txt")).toBe("shared-b\n");
+  });
 });
 
 describe("parallel_edit tool", () => {

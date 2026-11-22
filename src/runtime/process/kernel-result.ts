@@ -84,6 +84,15 @@ export function toProcessRunResult(
     ...(stderrTruncated && kernelResult.stderrRef ? { stderr: kernelResult.stderrRef } : {}),
   };
 
+  const enrichedKernel: KernelOperationRef = {
+    ...kernel,
+    ...(kernelResult.confined !== undefined ? { confined: kernelResult.confined } : {}),
+    ...(kernelResult.confinementDriver ? { confinementDriver: kernelResult.confinementDriver } : {}),
+    ...(kernelResult.peakMemoryBytes !== undefined ? { peakMemoryBytes: kernelResult.peakMemoryBytes } : {}),
+    ...(kernelResult.cpuTimeMs !== undefined ? { cpuTimeMs: kernelResult.cpuTimeMs } : {}),
+    ...(kernelResult.treeSettlement ? { treeSettlement: kernelResult.treeSettlement } : {}),
+  };
+
   return {
     ...base,
     code: kernelResult.exitCode,
@@ -101,7 +110,7 @@ export function toProcessRunResult(
     peakRetainedBytes: retainedBytes(kernelResult, context.budget),
     ...(Object.keys(spillPaths).length > 0 ? { spillPaths } : {}),
     ...(kernelResult.residualProcessesReaped ? { leftoversStopped: true as const } : {}),
-    kernel,
+    kernel: enrichedKernel,
   };
 }
 

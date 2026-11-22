@@ -427,6 +427,68 @@ describe("KernelSession: identity, snapshots, lifecycle", () => {
       .rejects.toThrow(/closed/);
     h.dispose();
   });
+
+  it("shares one base snapshot across concurrent transactions until explicitly pruned", async () => {
+    const h = await openTemp("shared-base");
+    const git = (args: string[]) => execFileSync("git", args, { cwd: h.workspace, encoding: "utf8" });
+    try {
+      git(["init", "-q", "-b", "main"]);
+      fs.writeFileSync(path.join(h.workspace, "a.txt"), "init-a\n");
+      fs.writeFileSync(path.join(h.workspace, "b.txt"), "init-b\n");
+      git(["add", "."]);
+      git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+
+      const base = await h.session.captureSnapshot();
+      const txA = await h.session.beginTransaction("A", { baseSnapshotId: base.id });
+      const txB = await h.session.beginTransaction("B", { baseSnapshotId: base.id });
+      expect(txA.baseSnapshotId).toBe(base.id);
+      expect(txB.baseSnapshotId).toBe(base.id);
+
+      fs.writeFileSync(path.join(txA.forkRoot, "a.txt"), "from-a\n");
+      const commitA = await h.session.commitTransaction(txA.txId, txA.baseSnapshotId, undefined, true);
+      expect(commitA.status).toBe("committed");
+      expect(h.session.listSnapshotIds()).toContain(base.id);
+
+      fs.writeFileSync(path.join(txB.forkRoot, "b.txt"), "from-b\n");
+      const commitB = await h.session.commitTransaction(txB.txId, txB.baseSnapshotId, undefined, true);
+      expect(commitB.status).toBe("committed");
+
+      expect(await h.session.pruneSnapshots([base.id])).toEqual([base.id]);
+      expect(h.session.listSnapshotIds()).toEqual([]);
+      expect(fs.readFileSync(path.join(h.workspace, "a.txt"), "utf8")).toBe("from-a\n");
+      expect(fs.readFileSync(path.join(h.workspace, "b.txt"), "utf8")).toBe("from-b\n");
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("prunes ended fork trees and orphan logs via pruneArtifacts", async () => {
+    const h = await openTemp("prune-session");
+    try {
+      const oldTime = new Date(Date.now() - 3 * 60 * 60_000);
+      const endedFork = path.join(h.domainPath, "forks", "tx-ended");
+      fs.mkdirSync(endedFork, { recursive: true });
+      const forkFile = path.join(endedFork, "stale.txt");
+      fs.writeFileSync(forkFile, "stale\n");
+      fs.utimesSync(forkFile, oldTime, oldTime);
+      fs.utimesSync(endedFork, oldTime, oldTime);
+
+      const bgDir = path.join(h.domainPath, "background");
+      fs.mkdirSync(bgDir, { recursive: true });
+      const orphanLog = path.join(bgDir, "job-old.log");
+      fs.writeFileSync(orphanLog, "old log line\n");
+      fs.utimesSync(orphanLog, oldTime, oldTime);
+
+      const res = h.session.pruneArtifacts({ maxAgeMs: 60 * 60_000 });
+      expect(res.deletedForks).toBe(1);
+      expect(res.deletedLogs).toBe(1);
+      expect(res.freedBytes).toBeGreaterThan(0);
+      expect(fs.existsSync(endedFork)).toBe(false);
+      expect(fs.existsSync(orphanLog)).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
 });
 
 describe("mapKernelTermination", () => {

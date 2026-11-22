@@ -222,7 +222,7 @@ export function createAuthorizationRecorder(
 /** `/kernel` — status of this session's domain; `/kernel adjudicate <opId> [verdict] [note]`. */
 export function registerKernelCommand(host: ExtensionHost, getSession: () => KernelSession | undefined): void {
   host.registerCommand("kernel", {
-    description: "Kernel domain status; /kernel adjudicate <opId> resolves an indeterminate operation.",
+    description: "Kernel domain status; /kernel adjudicate <opId> | /kernel prune [maxAgeHours].",
     group: "diagnostics",
     weight: 90,
     handler: async (args) => {
@@ -237,6 +237,14 @@ export function registerKernelCommand(host: ExtensionHost, getSession: () => Ker
           ? ` residual pids: ${record.residualPids.join(", ")}`
           : "";
         return `Adjudicated ${record.operationId}: ${record.verdict}.${residual}`;
+      }
+      if (sub === "prune") {
+        const hours = opId !== undefined ? Number(opId) : 24;
+        if (!Number.isFinite(hours) || hours < 0 || verdictArg !== undefined) {
+          return "usage: /kernel prune [maxAgeHours]";
+        }
+        const res = session.pruneArtifacts({ maxAgeMs: Math.round(hours * 60 * 60 * 1000) });
+        return `Pruned session domain (${hours}h): ${res.deletedArtifacts} artifacts, ${res.deletedForks} forks, ${res.deletedLogs} logs (${res.freedBytes} bytes freed).`;
       }
       return await formatKernelStatus(session);
     },

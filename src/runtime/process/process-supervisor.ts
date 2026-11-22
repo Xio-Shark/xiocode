@@ -103,6 +103,11 @@ export type KernelOperationRef = Readonly<{
   indeterminate?: boolean;
   /** Facts replayed from the journal (same opId + input), nothing was spawned. */
   replayed?: boolean;
+  confined?: boolean;
+  confinementDriver?: string;
+  peakMemoryBytes?: number;
+  cpuTimeMs?: number;
+  treeSettlement?: "empty" | "reaped" | "unverified";
 }>;
 
 const DEFAULT_TERM_GRACE_MS = 500;

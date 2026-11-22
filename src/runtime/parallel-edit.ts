@@ -74,7 +74,8 @@ export type TaskReport = Readonly<{
   usage?: TokenUsage;
 }>;
 
-type TransactionPort = Pick<KernelSession, "beginTransaction" | "commitTransaction" | "abortTransaction">;
+type TransactionPort = Pick<KernelSession, "beginTransaction" | "commitTransaction" | "abortTransaction">
+  & Partial<Pick<KernelSession, "pruneSnapshots">>;
 
 export const MAX_PARALLEL_TASKS = 4;
 const COMMIT_LEASE_WAIT_MS = 60_000;
@@ -92,42 +93,63 @@ export async function runParallelEdit(
   runWorker: RunWorker,
   signal?: AbortSignal,
 ): Promise<readonly TaskReport[]> {
-  // Forks are taken one after another: each is a kernel snapshot of the workspace.
+  if (tasks.length === 0) return [];
+  const shareBaseline = tasks.length > 1 && typeof kernel.pruneSnapshots === "function";
+  let sharedBaseSnapshotId: string | undefined;
+  // Share one baseline snapshot across concurrent workers when pruneSnapshots is available.
   const opened: Readonly<{ task: ParallelTask; txId: string; forkRoot: string; baseSnapshotId: string }>[] = [];
   try {
-    for (const task of tasks) opened.push({ task, ...(await kernel.beginTransaction(task.name)) });
-  } catch (error) {
-    await Promise.all(opened.map((tx) => kernel.abortTransaction(tx.txId, tx.baseSnapshotId, "setup failed")));
-    throw error;
-  }
-  const names = new Map(opened.map((tx) => [tx.txId, tx.task.name]));
-  const reports = await Promise.all(opened.map(async (tx): Promise<TaskReport> => {
-    let outcome: WorkerOutcome;
     try {
-      outcome = await runWorker({ task: tx.task, forkRoot: tx.forkRoot, ...(signal ? { signal } : {}) });
+      for (let i = 0; i < tasks.length; i += 1) {
+        const task = tasks[i]!;
+        const tx = await kernel.beginTransaction(
+          task.name,
+          shareBaseline && sharedBaseSnapshotId ? { baseSnapshotId: sharedBaseSnapshotId } : undefined,
+        );
+        if (shareBaseline && i === 0) {
+          sharedBaseSnapshotId = tx.baseSnapshotId;
+        }
+        opened.push({ task, ...tx });
+      }
     } catch (error) {
-      outcome = { success: false, summary: `worker failed: ${error instanceof Error ? error.message : String(error)}` };
+      await Promise.all(
+        opened.map((tx) => kernel.abortTransaction(tx.txId, tx.baseSnapshotId, "setup failed", shareBaseline)),
+      );
+      throw error;
     }
-    const base = {
-      name: tx.task.name, summary: outcome.summary, conflicts: [], lostTo: [],
-      ...(outcome.observations ? { observations: outcome.observations } : {}),
-      ...(outcome.usage ? { usage: outcome.usage } : {}),
-    };
-    if (!outcome.success || outcome.cancelled || signal?.aborted) {
-      await kernel.abortTransaction(tx.txId, tx.baseSnapshotId, outcome.cancelled ? "cancelled" : "worker failed");
-      return { ...base, status: outcome.cancelled || signal?.aborted ? "cancelled" : "failed", writeSet: [] };
+    const names = new Map(opened.map((tx) => [tx.txId, tx.task.name]));
+    const reports = await Promise.all(opened.map(async (tx): Promise<TaskReport> => {
+      let outcome: WorkerOutcome;
+      try {
+        outcome = await runWorker({ task: tx.task, forkRoot: tx.forkRoot, ...(signal ? { signal } : {}) });
+      } catch (error) {
+        outcome = { success: false, summary: `worker failed: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const base = {
+        name: tx.task.name, summary: outcome.summary, conflicts: [], lostTo: [],
+        ...(outcome.observations ? { observations: outcome.observations } : {}),
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+      };
+      if (!outcome.success || outcome.cancelled || signal?.aborted) {
+        await kernel.abortTransaction(tx.txId, tx.baseSnapshotId, outcome.cancelled ? "cancelled" : "worker failed", shareBaseline);
+        return { ...base, status: outcome.cancelled || signal?.aborted ? "cancelled" : "failed", writeSet: [] };
+      }
+      const options = outcome.replayable && outcome.observations ? { observations: observationValidation(outcome.observations) } : undefined;
+      const result = await commitWhenLeaseFree(kernel, tx.txId, tx.baseSnapshotId, options, shareBaseline);
+      if (result.status === "committed") return { ...base, status: "committed", writeSet: result.writeSet, validation: result.validation };
+      await kernel.abortTransaction(tx.txId, tx.baseSnapshotId, "conflict", shareBaseline);
+      const lostTo = [...new Set(result.conflicts.flatMap((c) => (c.otherTxId ? [names.get(c.otherTxId) ?? c.otherTxId] : [])))];
+      return {
+        ...base, status: "conflict", writeSet: result.writeSet, conflicts: result.conflicts, lostTo,
+        ...(result.observation ? { observation: result.observation } : {}),
+      };
+    }));
+    return reports;
+  } finally {
+    if (shareBaseline && sharedBaseSnapshotId) {
+      await kernel.pruneSnapshots?.([sharedBaseSnapshotId]).catch(() => undefined);
     }
-    const options = outcome.replayable && outcome.observations ? { observations: observationValidation(outcome.observations) } : undefined;
-    const result = await commitWhenLeaseFree(kernel, tx.txId, tx.baseSnapshotId, options);
-    if (result.status === "committed") return { ...base, status: "committed", writeSet: result.writeSet, validation: result.validation };
-    await kernel.abortTransaction(tx.txId, tx.baseSnapshotId, "conflict");
-    const lostTo = [...new Set(result.conflicts.flatMap((c) => (c.otherTxId ? [names.get(c.otherTxId) ?? c.otherTxId] : [])))];
-    return {
-      ...base, status: "conflict", writeSet: result.writeSet, conflicts: result.conflicts, lostTo,
-      ...(result.observation ? { observation: result.observation } : {}),
-    };
-  }));
-  return reports;
+  }
 }
 
 /** Commit takes the workspace write lease; a command holding it right now is waited out (bounded). */
@@ -136,11 +158,12 @@ async function commitWhenLeaseFree(
   txId: string,
   baseSnapshotId: string,
   options?: CommitOptions,
+  keepBaseSnapshot?: boolean,
 ): Promise<CommitResult> {
   const deadline = Date.now() + COMMIT_LEASE_WAIT_MS;
   for (;;) {
     try {
-      return await kernel.commitTransaction(txId, baseSnapshotId, options);
+      return await kernel.commitTransaction(txId, baseSnapshotId, options, keepBaseSnapshot);
     } catch (error) {
       if (!(error instanceof ResourceConflictError) || Date.now() > deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, COMMIT_LEASE_POLL_MS));

@@ -189,6 +189,32 @@ describe("authorization recorder and /kernel", () => {
       domain.close();
     }
   });
+
+  it("supports /kernel prune to remove stale forks and orphan logs", async () => {
+    const session = await openSession("prune-cmd");
+    const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+    const staleFork = path.join(session.domainPath, "forks", "tx-ended");
+    fs.mkdirSync(staleFork, { recursive: true });
+    const forkFile = path.join(staleFork, "f.txt");
+    fs.writeFileSync(forkFile, "old\n");
+    fs.utimesSync(forkFile, oldTime, oldTime);
+    fs.utimesSync(staleFork, oldTime, oldTime);
+
+    const bgDir = path.join(session.domainPath, "background");
+    fs.mkdirSync(bgDir, { recursive: true });
+    const staleLog = path.join(bgDir, "old.log");
+    fs.writeFileSync(staleLog, "old log\n");
+    fs.utimesSync(staleLog, oldTime, oldTime);
+
+    const host = new ExtensionHost();
+    registerKernelCommand(host, () => session);
+
+    expect(String(await host.runCommand("kernel", "prune -1"))).toMatch(/usage: \/kernel prune/);
+    const out = String(await host.runCommand("kernel", "prune 0"));
+    expect(out).toContain("Pruned session domain (0h): 0 artifacts, 1 forks, 1 logs");
+    expect(fs.existsSync(staleFork)).toBe(false);
+    expect(fs.existsSync(staleLog)).toBe(false);
+  });
 });
 
 describe("recovery notices", () => {

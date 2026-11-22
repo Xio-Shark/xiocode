@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { BackgroundJobs } from "./background-jobs.ts";
 import { KernelSession } from "./kernel-session.ts";
 
 function isAlive(pid: number): boolean {
@@ -101,6 +102,30 @@ describe("background jobs on kernel services", () => {
     const write = await session.run({ command: "/bin/sh", args: ["-c", "echo x > f.txt"], cwd: workspace, env });
     expect(write.code).toBe(0);
     expect(fs.readFileSync(path.join(workspace, "f.txt"), "utf8")).toBe("x\n");
+  });
+
+  it("caps retained exited jobs at maxRetainedExited and removes evicted logs", async () => {
+    const jobs = new BackgroundJobs({
+      startService: (name, spec) => session.startService(name, spec),
+      operationOutcome: (opId) => session.operationOutcome(opId),
+      logDir: path.join(tempDir, "bg-capped"),
+      maxRetainedExited: 2,
+    });
+    const startedIds: string[] = [];
+    const logPaths: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const { job } = await jobs.start({ command: `echo job-${i}`, cwd: workspace, env, settleMs: 50 });
+      startedIds.push(job.id);
+      logPaths.push(job.logPath);
+      expect(await waitFor(() => jobs.get(job.id)?.state === "exited", 3_000)).toBe(true);
+    }
+
+    const retained = jobs.list();
+    expect(retained.map((j) => j.id)).toEqual(startedIds.slice(1));
+    expect(fs.existsSync(logPaths[0]!)).toBe(false);
+    expect(fs.existsSync(logPaths[1]!)).toBe(true);
+    expect(fs.existsSync(logPaths[2]!)).toBe(true);
+    expect(() => jobs.output(startedIds[0]!)).toThrow(/no background job/);
   });
 });
 

@@ -17,6 +17,7 @@ import type { ServiceHandle, ServiceSpec } from "@xioflow/kernel";
 const DEFAULT_SETTLE_MS = 1_500;
 const STOP_GRACE_MS = 1_000;
 const DEFAULT_TAIL_BYTES = 4_096;
+const DEFAULT_MAX_RETAINED_EXITED = 64;
 
 export type BackgroundJobState = "running" | "exited" | "stopped" | "stop_unconfirmed";
 
@@ -40,6 +41,7 @@ export type BackgroundJobsDeps = Readonly<{
   /** Final result status the kernel recorded for an operation; undefined while it has none. */
   operationOutcome: (opId: string) => string | undefined;
   logDir: string;
+  maxRetainedExited?: number;
 }>;
 
 type Job = {
@@ -47,16 +49,19 @@ type Job = {
   handle: ServiceHandle;
   state: BackgroundJobState;
   exit?: BackgroundJobInfo["exit"];
+  completedAt?: string;
   log: fs.WriteStream;
 };
 
 export class BackgroundJobs {
   readonly #deps: BackgroundJobsDeps;
   readonly #jobs = new Map<string, Job>();
+  readonly #maxRetainedExited: number;
   #sequence = 0;
 
   constructor(deps: BackgroundJobsDeps) {
     this.#deps = deps;
+    this.#maxRetainedExited = Math.max(0, deps.maxRetainedExited ?? DEFAULT_MAX_RETAINED_EXITED);
   }
 
   /** Starts `command` under `/bin/sh -c`, stderr merged into stdout, and returns its first output. */
@@ -96,10 +101,31 @@ export class BackgroundJobs {
       log,
     };
     this.#jobs.set(id, job);
+    let stdoutEnded = false;
+    const markStdoutEnded = (): void => {
+      stdoutEnded = true;
+    };
+    handle.stdout.once("end", markStdoutEnded);
+    handle.stdout.once("close", markStdoutEnded);
     handle.stdout.pipe(log);
+    const endLogWhenDrained = (): void => {
+      if (job.log.writableEnded) return;
+      if (stdoutEnded) {
+        job.log.end();
+        return;
+      }
+      const finish = (): void => {
+        if (!job.log.writableEnded) job.log.end();
+      };
+      handle.stdout.once("end", finish);
+      handle.stdout.once("close", finish);
+    };
     void handle.onInstanceExit.then((exit) => {
       if (job.state === "running") job.state = "exited";
       job.exit = { code: exit.exitCode, signal: exit.signal };
+      job.completedAt ??= new Date().toISOString();
+      endLogWhenDrained();
+      this.#evictExited();
     });
     await handle.ready;
     await Promise.race([
@@ -141,6 +167,9 @@ export class BackgroundJobs {
       const opId = job.handle.currentInstanceOpId;
       await job.handle.stop(STOP_GRACE_MS);
       job.state = this.#deps.operationOutcome(opId) === "indeterminate" ? "stop_unconfirmed" : "stopped";
+      job.completedAt ??= new Date().toISOString();
+      if (!job.log.writableEnded) job.log.end();
+      this.#evictExited();
     }
     return this.#info(job);
   }
@@ -149,8 +178,31 @@ export class BackgroundJobs {
   async stopAll(): Promise<readonly BackgroundJobInfo[]> {
     const running = [...this.#jobs.values()].filter((job) => job.state === "running");
     const stopped = await Promise.all(running.map((job) => this.stop(job.info.id)));
-    for (const job of this.#jobs.values()) job.log.end();
+    for (const job of this.#jobs.values()) {
+      if (!job.log.writableEnded) job.log.end();
+    }
     return stopped.filter((info) => info.state === "stop_unconfirmed");
+  }
+
+  #evictExited(): void {
+    const finished = [...this.#jobs.entries()].filter(
+      ([, job]) => job.state === "exited" || job.state === "stopped",
+    );
+    if (finished.length <= this.#maxRetainedExited) return;
+    finished.sort(
+      (a, b) => Date.parse(a[1].completedAt ?? a[1].info.startedAt) - Date.parse(b[1].completedAt ?? b[1].info.startedAt),
+    );
+    const excess = finished.length - this.#maxRetainedExited;
+    for (let i = 0; i < excess; i += 1) {
+      const [id, victim] = finished[i]!;
+      this.#jobs.delete(id);
+      try {
+        if (!victim.log.writableEnded) victim.log.destroy();
+      } catch {}
+      try {
+        fs.rmSync(victim.info.logPath, { force: true });
+      } catch {}
+    }
   }
 
   #require(id: string): Job {

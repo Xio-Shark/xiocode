@@ -112,6 +112,15 @@ export type KernelOperationFact = Readonly<{
   result?: Operation["result"];
 }>;
 
+export type KernelSessionPruneResult = Readonly<{
+  deletedArtifacts: number;
+  deletedForks: number;
+  deletedLogs: number;
+  freedBytes: number;
+}>;
+
+const DEFAULT_ARTIFACT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 export class KernelSession {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -412,7 +421,7 @@ export class KernelSession {
       const raw = toProcessRunResult(await pending, {
         budget, started, cleanupGuarantee, opId, domainPath: this.domainPath,
       });
-      const result = confined ? withConfinementNote(raw, this.workspaceRoot) : raw;
+      const result = (raw.kernel?.confined ?? Boolean(confined)) ? withConfinementNote(raw, this.workspaceRoot) : raw;
       return holder ? withQueueNote(result, holder) : result;
     } catch (err) {
       if (err instanceof ResourceConflictError) {
@@ -475,12 +484,31 @@ export class KernelSession {
   }
 
   /**
+   * Prune expired artifacts, ended/expired fork directories, and unretained expired
+   * background job logs inside this session domain.
+   */
+  pruneArtifacts(options?: Readonly<{ maxAgeMs?: number }>): KernelSessionPruneResult {
+    this.#assertOpen();
+    const protectedLogPaths = new Set(this.jobs.list().map((job) => path.resolve(job.logPath)));
+    return pruneDomainStorage({
+      domain: this.#domain,
+      domainPath: this.domainPath,
+      maxAgeMs: options?.maxAgeMs,
+      activeRunIds: [this.#launchRunId, this.#turnRunId],
+      protectedLogPaths,
+    });
+  }
+
+  /**
    * Opens a workspace transaction: the kernel snapshots the workspace and
    * forks it (a detached worktree under the domain), and an agent works in
    * `forkRoot`. Commit validates its reads and writes against transactions
    * committed since and against direct writes to the workspace.
    */
-  async beginTransaction(name: string): Promise<Readonly<{ txId: string; forkRoot: string; baseSnapshotId: string }>> {
+  async beginTransaction(
+    name: string,
+    options?: Readonly<{ baseSnapshotId?: string }>,
+  ): Promise<Readonly<{ txId: string; forkRoot: string; baseSnapshotId: string }>> {
     this.#assertOpen();
     const txId = this.#oneOffOpId(`tx-${sanitizeId(name).slice(0, 24)}`);
     const tx = await this.#supervisor.beginWorkspaceTransaction({
@@ -488,6 +516,7 @@ export class KernelSession {
       runId: this.currentRunId,
       root: this.workspaceRoot,
       forkPath: path.join(this.domainPath, "forks", txId),
+      ...(options?.baseSnapshotId ? { baseSnapshotId: options.baseSnapshotId } : {}),
     });
     return { txId: tx.txId, forkRoot: tx.forkRoot, baseSnapshotId: tx.baseSnapshotId };
   }
@@ -497,17 +526,27 @@ export class KernelSession {
    * With `observations`, a change to a file the transaction only read is not a conflict when replaying
    * the log on the current workspace gives the same results (the kernel decides; ARCHITECTURE §3.9).
    */
-  async commitTransaction(txId: string, baseSnapshotId: string, options?: CommitOptions): Promise<CommitResult> {
+  async commitTransaction(
+    txId: string,
+    baseSnapshotId: string,
+    options?: CommitOptions,
+    keepBaseSnapshot?: boolean,
+  ): Promise<CommitResult> {
     this.#assertOpen();
     const result = await this.#supervisor.commitWorkspaceTransaction(txId, options);
-    if (result.status === "committed") await this.pruneSnapshots([baseSnapshotId]);
+    if (result.status === "committed" && keepBaseSnapshot !== true) await this.pruneSnapshots([baseSnapshotId]);
     return result;
   }
 
-  async abortTransaction(txId: string, baseSnapshotId: string, reason: string): Promise<void> {
+  async abortTransaction(
+    txId: string,
+    baseSnapshotId: string,
+    reason: string,
+    keepBaseSnapshot?: boolean,
+  ): Promise<void> {
     this.#assertOpen();
     await this.#supervisor.abortWorkspaceTransaction(txId, reason);
-    await this.pruneSnapshots([baseSnapshotId]);
+    if (keepBaseSnapshot !== true) await this.pruneSnapshots([baseSnapshotId]);
   }
 
   /**
@@ -703,4 +742,101 @@ function realpathOr(value: string): string {
 export function sanitizeId(value: string): string {
   const sanitized = value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   return sanitized.length > 0 ? sanitized.slice(0, 64) : "session";
+}
+
+/**
+ * Shared storage reaper for XioCode session domains (live session or closed offline prune).
+ * Reaps domain-owned expired artifacts plus finished/expired fork trees and unretained background logs.
+ */
+export function pruneDomainStorage(input: Readonly<{
+  domain: ExecutionDomain;
+  domainPath: string;
+  maxAgeMs?: number;
+  nowMs?: number;
+  activeRunIds?: readonly (string | undefined)[];
+  protectedLogPaths?: ReadonlySet<string>;
+}>): KernelSessionPruneResult {
+  const maxAgeMs = Math.max(0, input.maxAgeMs ?? DEFAULT_ARTIFACT_MAX_AGE_MS);
+  const now = input.nowMs ?? Date.now();
+  let freedBytes = 0;
+
+  const artifactsDir = path.join(input.domainPath, "artifacts");
+  const artifactSizes = new Map<string, number>();
+  if (fs.existsSync(artifactsDir)) {
+    for (const entry of fs.readdirSync(artifactsDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.resolve(artifactsDir, entry.name);
+      try {
+        artifactSizes.set(fullPath, fs.lstatSync(fullPath).size);
+      } catch {}
+    }
+  }
+
+  const artRes = input.domain.pruneArtifacts({ olderThanMs: maxAgeMs, nowMs: now });
+  for (const deletedPath of artRes.deleted) {
+    freedBytes += artifactSizes.get(path.resolve(deletedPath)) ?? 0;
+  }
+
+  let deletedForks = 0;
+  const forksDir = path.join(input.domainPath, "forks");
+  if (fs.existsSync(forksDir)) {
+    const store = input.domain.getStore();
+    const activeRuns = new Set(
+      (input.activeRunIds ?? []).filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+    for (const entry of fs.readdirSync(forksDir, { withFileTypes: true })) {
+      const forkPath = path.join(forksDir, entry.name);
+      try {
+        const st = fs.lstatSync(forkPath);
+        const events = store.getTransactionEvents(input.domain.domainId, entry.name);
+        const beginEvt = events.find((e) => e.type === "TX_BEGUN");
+        const hasEnded = events.some((e) => e.type === "TX_COMMITTED" || e.type === "TX_ABORTED");
+        const isCurrentRun = beginEvt?.runId !== undefined && activeRuns.has(beginEvt.runId);
+        const orphaned = hasEnded || (!isCurrentRun && (maxAgeMs === 0 || now - st.mtimeMs >= maxAgeMs));
+        if (!orphaned) continue;
+        freedBytes += pathSizeBytes(forkPath);
+        fs.rmSync(forkPath, { recursive: true, force: true });
+        deletedForks += 1;
+      } catch {}
+    }
+  }
+
+  let deletedLogs = 0;
+  const bgDir = path.join(input.domainPath, "background");
+  if (fs.existsSync(bgDir)) {
+    for (const entry of fs.readdirSync(bgDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.resolve(bgDir, entry.name);
+      if (input.protectedLogPaths?.has(fullPath)) continue;
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (maxAgeMs > 0 && now - st.mtimeMs < maxAgeMs) continue;
+        fs.rmSync(fullPath, { force: true });
+        deletedLogs += 1;
+        freedBytes += st.size;
+      } catch {}
+    }
+  }
+
+  return {
+    deletedArtifacts: artRes.deleted.length,
+    deletedForks,
+    deletedLogs,
+    freedBytes,
+  };
+}
+
+function pathSizeBytes(targetPath: string): number {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isFile() || st.isSymbolicLink()) return st.size;
+    if (!st.isDirectory()) return 0;
+    let total = 0;
+    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      total += pathSizeBytes(path.join(targetPath, entry.name));
+    }
+    return total;
+  } catch {
+    return 0;
+  }
 }
