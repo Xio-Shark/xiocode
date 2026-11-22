@@ -103,4 +103,56 @@ describe("xio kernel", () => {
     expect(stopped.code).toBe(0);
     expect(stopped.out).toContain("arbiter stopped");
   });
+
+  it("prune cleans ended domain artifacts and skips live domains holding domain.lock", async () => {
+    const root = tempRoot();
+    const ws = path.join(root, "ws");
+    const domainRoot = path.join(root, "kroot");
+    const xioflowHome = path.join(root, "xfhome");
+    const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+
+    const closedDom = path.join(domainRoot, "ws-closed");
+    ExecutionDomain.acquire(closedDom, "closed-id").close();
+    const endedFork = path.join(closedDom, "forks", "tx-old");
+    fs.mkdirSync(endedFork, { recursive: true });
+    const forkFile = path.join(endedFork, "leftover.txt");
+    fs.writeFileSync(forkFile, "stale fork\n");
+    fs.utimesSync(forkFile, oldTime, oldTime);
+    fs.utimesSync(endedFork, oldTime, oldTime);
+
+    const bgDir = path.join(closedDom, "background");
+    fs.mkdirSync(bgDir, { recursive: true });
+    const oldLog = path.join(bgDir, "job-1.log");
+    fs.writeFileSync(oldLog, "stale log\n");
+    fs.utimesSync(oldLog, oldTime, oldTime);
+
+    const liveDom = path.join(domainRoot, "ws-live");
+    fs.mkdirSync(path.join(liveDom, "background"), { recursive: true });
+    const liveLog = path.join(liveDom, "background", "live.log");
+    fs.writeFileSync(liveLog, "live log\n");
+    fs.utimesSync(liveLog, oldTime, oldTime);
+    fs.mkdirSync(ws, { recursive: true });
+
+    const live = ExecutionDomain.acquire(liveDom, "live-id");
+    try {
+      const env = { ...process.env, XIOCODE_KERNEL_DOMAIN_ROOT: domainRoot, XIOFLOW_RUNTIME_HOME: xioflowHome };
+      const res = await cli(["prune", "--workspace", ws, "--all", "--max-age-hours", "0", "--json"], env);
+      expect(res.code).toBe(0);
+      const parsed = JSON.parse(res.out) as {
+        prunedDomains: number;
+        skippedLiveDomains: number;
+        deletedForks: number;
+        deletedLogs: number;
+      };
+      expect(parsed.skippedLiveDomains).toBe(1);
+      expect(parsed.prunedDomains).toBeGreaterThanOrEqual(1);
+      expect(parsed.deletedForks).toBe(1);
+      expect(parsed.deletedLogs).toBe(1);
+      expect(fs.existsSync(endedFork)).toBe(false);
+      expect(fs.existsSync(oldLog)).toBe(false);
+      expect(fs.existsSync(liveLog)).toBe(true);
+    } finally {
+      live.close();
+    }
+  });
 });

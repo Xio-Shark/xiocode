@@ -143,7 +143,11 @@ async function checkKernel(
     };
   }
   try {
-    const [{ resolveKernelDriver }, { probePlatformConfinement, probeReaperProtocol }] = await Promise.all([
+    const [{ resolveKernelDriver }, {
+      probePlatformConfinement,
+      probeReaperProtocol,
+      resolveSharedWorkspaceDomainPath,
+    }] = await Promise.all([
       import("../runtime/process/kernel-driver.ts"),
       import("../runtime/process/kernel-medium-bridge.ts"),
     ]);
@@ -156,10 +160,13 @@ async function checkKernel(
       ? ` (${reaper.protocol}, ${reaper.treeScope ?? "tracked_tree"}, vfs=${reaper.vfsTracing ? "shim" : "atime"})`
       : ` (${choice.reason})`;
     const confineLabel = confinement.length > 0 ? confinement.join(", ") : "none";
+    const sharedDomain = resolveSharedWorkspaceDomainPath(process.cwd(), env);
+    const arbiterSockBytes = Buffer.byteLength(`${sharedDomain}/arb.sock`, "utf8");
+    const ipcSuffix = arbiterSockBytes > 96 ? " · arbiter-ipc: short-fallback" : "";
     return {
       status: "ok",
       name: "kernel",
-      detail: `@xioflow/kernel · ${choice.name}${proto} · confine: ${confineLabel}`,
+      detail: `@xioflow/kernel · ${choice.name}${proto} · confine: ${confineLabel}${ipcSuffix}`,
     };
   } catch (error) {
     return {

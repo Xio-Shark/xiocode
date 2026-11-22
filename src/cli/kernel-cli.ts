@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { DomainLockedError, ExecutionDomain } from "@xioflow/kernel";
+import { DomainLockedError, ExecutionDomain, KernelMedium, type WorkspaceArbiterClient } from "@xioflow/kernel";
 
 import {
   connectWorkspaceMedium,
@@ -14,6 +14,7 @@ import {
   resolveSharedWorkspaceDomainPath,
 } from "../runtime/process/kernel-medium-bridge.ts";
 import { kernelDomainRoot } from "../runtime/process/kernel-process.ts";
+import { pruneDomainStorage } from "../runtime/process/kernel-session.ts";
 import { createCliStyle, shouldStyleCli, type CliStyle } from "./cli-style.ts";
 
 export type KernelCliOptions = Readonly<{
@@ -53,6 +54,9 @@ export async function runKernelCli(
   }
   if (subCommand === "arbiter") {
     return handleArbiter(args.slice(1), cwd, env, write, writeErr, s);
+  }
+  if (subCommand === "prune") {
+    return handlePrune(args.slice(1), cwd, env, write, writeErr, s);
   }
 
   writeErr(`Unknown kernel subcommand: "${subCommand}"\n\n${kernelHelp(env, s)}`);
@@ -262,6 +266,237 @@ async function handleArbiter(
   }
 }
 
+type PruneCounts = Readonly<{
+  deletedArtifacts: number;
+  deletedBlobs: number;
+  deletedForks: number;
+  deletedLogs: number;
+  freedBytes: number;
+}>;
+
+/**
+ * `xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--all] [--json]`.
+ * Reaps expired artifacts, blobs, forks, and logs without stealing live session locks.
+ */
+async function handlePrune(
+  args: readonly string[],
+  defaultCwd: string,
+  env: NodeJS.ProcessEnv,
+  write: (chunk: string) => void,
+  writeErr: (chunk: string) => void,
+  s: CliStyle,
+): Promise<number> {
+  let workspace = defaultCwd;
+  let explicitDomain: string | undefined;
+  let maxAgeHours = 24;
+  let scanAllSessions = false;
+  let asJson = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--workspace" && i + 1 < args.length) {
+      workspace = path.resolve(args[++i]!);
+    } else if (arg === "--domain" && i + 1 < args.length) {
+      explicitDomain = path.resolve(args[++i]!);
+    } else if (arg === "--max-age-hours" && i + 1 < args.length) {
+      maxAgeHours = Number(args[++i]!);
+    } else if (arg.startsWith("--max-age-hours=")) {
+      maxAgeHours = Number(arg.slice("--max-age-hours=".length));
+    } else if (arg === "--all") {
+      scanAllSessions = true;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else {
+      writeErr(`Unknown prune option: "${arg}"\n\n${kernelHelp(env, s)}`);
+      return 1;
+    }
+  }
+
+  if (!Number.isFinite(maxAgeHours) || maxAgeHours < 0) {
+    writeErr("Error: --max-age-hours must be a non-negative number.\n");
+    return 1;
+  }
+  const maxAgeMs = Math.round(maxAgeHours * 60 * 60 * 1000);
+
+  let totals = {
+    deletedArtifacts: 0,
+    deletedBlobs: 0,
+    deletedForks: 0,
+    deletedLogs: 0,
+    freedBytes: 0,
+  };
+  let prunedDomains = 0;
+  let skippedLiveDomains = 0;
+  const details: Array<Record<string, unknown>> = [];
+
+  const accumulate = (part: Partial<PruneCounts>): void => {
+    totals.deletedArtifacts += part.deletedArtifacts ?? 0;
+    totals.deletedBlobs += part.deletedBlobs ?? 0;
+    totals.deletedForks += part.deletedForks ?? 0;
+    totals.deletedLogs += part.deletedLogs ?? 0;
+    totals.freedBytes += part.freedBytes ?? 0;
+  };
+
+  try {
+    if (explicitDomain) {
+      const isMedium = fs.existsSync(path.join(explicitDomain, "arbiter.json"))
+        || fs.existsSync(path.join(explicitDomain, "blobs"));
+      if (isMedium) {
+        const res = await pruneSharedMediumDomain(workspace, explicitDomain, maxAgeMs, env);
+        if (!res.skipped) prunedDomains += 1;
+        accumulate(res);
+        details.push({ domainPath: explicitDomain, kind: "medium", ...res });
+      } else {
+        const res = pruneClosedSessionDomain(explicitDomain, maxAgeMs);
+        if (res.skippedLive) {
+          skippedLiveDomains += 1;
+        } else if (!res.skipped) {
+          prunedDomains += 1;
+        }
+        accumulate(res);
+        details.push({ domainPath: explicitDomain, kind: "session", ...res });
+      }
+    } else {
+      const sharedDomainPath = resolveSharedWorkspaceDomainPath(workspace, env);
+      const mediumRes = await pruneSharedMediumDomain(workspace, sharedDomainPath, maxAgeMs, env);
+      if (!mediumRes.skipped) prunedDomains += 1;
+      accumulate(mediumRes);
+      if (!mediumRes.skipped) {
+        details.push({ domainPath: sharedDomainPath, kind: "medium", ...mediumRes });
+      }
+
+      const root = kernelDomainRoot(env);
+      const wsBase = path.basename(realpathOr(workspace)).replace(/[^A-Za-z0-9._-]+/g, "-") || "workspace";
+      const candidates = listDomains(root).filter((domainPath) =>
+        scanAllSessions || path.basename(domainPath).startsWith(`${wsBase}-`),
+      );
+      for (const domainPath of candidates) {
+        const res = pruneClosedSessionDomain(domainPath, maxAgeMs);
+        if (res.skippedLive) {
+          skippedLiveDomains += 1;
+        } else if (!res.skipped) {
+          prunedDomains += 1;
+        }
+        accumulate(res);
+        details.push({ domainPath, kind: "session", ...res });
+      }
+    }
+
+    const report = {
+      workspaceRoot: workspace,
+      maxAgeHours,
+      prunedDomains,
+      skippedLiveDomains,
+      ...totals,
+      domains: details,
+    };
+
+    if (asJson) {
+      write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      write(
+        `${s.success("✔")} pruned ${prunedDomains} domain(s)`
+          + `${skippedLiveDomains > 0 ? `, skipped ${skippedLiveDomains} live domain(s)` : ""}: `
+          + `${totals.deletedArtifacts} artifacts, ${totals.deletedBlobs} blobs, `
+          + `${totals.deletedForks} forks, ${totals.deletedLogs} logs (${totals.freedBytes} bytes freed)\n`,
+      );
+    }
+    return 0;
+  } catch (err) {
+    writeErr(`${s.danger("✖ Prune failed:")} ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+async function pruneSharedMediumDomain(
+  workspace: string,
+  domainPath: string,
+  maxAgeMs: number,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  skipped?: boolean;
+  deletedArtifacts: number;
+  deletedBlobs: number;
+  deletedForks: number;
+  freedBytes: number;
+}> {
+  const status = await inspectWorkspaceArbiter(workspace, { domainPath, env });
+  const dbExists = fs.existsSync(path.join(domainPath, "domain.db"));
+  if (status.state === "live") {
+    const medium = await connectWorkspaceMedium(workspace, { domainPath, mode: "arbiter" });
+    try {
+      const res = await (medium as WorkspaceArbiterClient).prune({ maxAgeMs });
+      return res;
+    } finally {
+      await medium.close();
+    }
+  }
+  if (!dbExists) {
+    return { skipped: true, deletedArtifacts: 0, deletedBlobs: 0, deletedForks: 0, freedBytes: 0 };
+  }
+  const medium = await KernelMedium.open(workspace, { domainPath });
+  try {
+    return medium.prune({ maxAgeMs });
+  } finally {
+    await medium.close();
+  }
+}
+
+function pruneClosedSessionDomain(
+  domainPath: string,
+  maxAgeMs: number,
+): PruneCounts & Readonly<{ skipped?: boolean; skippedLive?: boolean }> {
+  const dbPath = path.join(domainPath, "domain.db");
+  if (!fs.existsSync(dbPath)) {
+    return { skipped: true, deletedArtifacts: 0, deletedBlobs: 0, deletedForks: 0, deletedLogs: 0, freedBytes: 0 };
+  }
+  const lock = readLock(domainPath);
+  if (lock && isAlive(lock.ownerPid)) {
+    return { skippedLive: true, deletedArtifacts: 0, deletedBlobs: 0, deletedForks: 0, deletedLogs: 0, freedBytes: 0 };
+  }
+  const domainId = readAnyDomainId(dbPath) ?? path.basename(domainPath);
+  let domain: ExecutionDomain;
+  try {
+    domain = ExecutionDomain.acquire(domainPath, domainId);
+  } catch (err) {
+    if (err instanceof DomainLockedError) {
+      return { skippedLive: true, deletedArtifacts: 0, deletedBlobs: 0, deletedForks: 0, deletedLogs: 0, freedBytes: 0 };
+    }
+    throw err;
+  }
+  try {
+    const res = pruneDomainStorage({ domain, domainPath, maxAgeMs });
+    return { ...res, deletedBlobs: 0 };
+  } finally {
+    domain.close();
+  }
+}
+
+function readAnyDomainId(dbPath: string): string | undefined {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      for (const table of ["tasks", "runs", "operations"] as const) {
+        const row = db.prepare(`SELECT domain_id FROM ${table} LIMIT 1`).get() as { domain_id?: string } | undefined;
+        if (row?.domain_id) return row.domain_id;
+      }
+      return undefined;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function realpathOr(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
 function listDomains(root: string): string[] {
   try {
     return fs.readdirSync(root, { withFileTypes: true })
@@ -394,6 +629,9 @@ function kernelHelp(env: NodeJS.ProcessEnv, s: CliStyle): string {
     `  ${s.bold("xio kernel arbiter [--workspace <dir>] [--ensure] [--shutdown]")}`,
     "    Inspect or manage the workspace UDS Micro-Arbiter (xio-arbiter/1), native",
     "    xio-reaper/1 protocol scope, and available OS write-confinement drivers.",
+    "",
+    `  ${s.bold("xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--all] [--json]")}`,
+    "    Reap expired artifacts, blobs, orphaned transaction forks, and unretained logs.",
     "",
     `  ${s.bold("xio kernel adjudicate <opId> [options]")}`,
     "    Resolve an indeterminate operation, releasing its retained leases under an",

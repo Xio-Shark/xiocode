@@ -105,4 +105,18 @@ describe("runDoctorCli", () => {
     expect(text).toContain("problem");
     expect(text).toContain("connect");
   });
+
+  it("reports arbiter-ipc short-fallback when XIOFLOW_RUNTIME_HOME exceeds the UDS socket limit", async () => {
+    const out: string[] = [];
+    const code = await runDoctorCli({
+      env: { ...env, XIOFLOW_RUNTIME_HOME: path.join(home, "x".repeat(80)) },
+      offline: true,
+      nodeVersion: "22.13.0",
+      platform: "darwin",
+      write: (chunk) => out.push(chunk),
+    });
+    expect(code).toBe(1); // missing config/keys in test env still flags overall status
+    const text = out.join("");
+    expect(text).toContain("arbiter-ipc: short-fallback");
+  });
 });
