@@ -212,6 +212,7 @@ describe("authorization recorder and /kernel", () => {
     expect(String(await host.runCommand("kernel", "prune -1"))).toMatch(/usage: \/kernel prune/);
     const out = String(await host.runCommand("kernel", "prune 0"));
     expect(out).toContain("Pruned session domain (0h): 0 artifacts, 1 forks, 1 logs");
+    expect(out).toContain("compacted ");
     expect(fs.existsSync(staleFork)).toBe(false);
     expect(fs.existsSync(staleLog)).toBe(false);
   });

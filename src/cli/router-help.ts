@@ -75,7 +75,7 @@ export function xioHelp(options: HelpFormatOptions = {}): string {
     cmd("xio doctor", "Self-check: Node / kernel / config / keys / connectivity (--offline skips probes)"),
     cmd("xio feedback", "Report a bug / request a feature (--bug, --feature, --no-open)"),
     cmd("xio models", "List provider/model ids, endpoint, offline models (--refresh updates saved lists)"),
-    cmd("xio kernel", "Supervised OS kernel: status / arbiter / adjudicate"),
+    cmd("xio kernel", "Supervised OS kernel: status / arbiter / prune / adjudicate"),
     "",
     section("Options:"),
     cmd("-p, --prompt <prompt>", "Run a single prompt non-interactively"),

@@ -3,7 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { DomainLockedError, ExecutionDomain, KernelMedium, type WorkspaceArbiterClient } from "@xioflow/kernel";
+import {
+  DomainLockedError,
+  ExecutionDomain,
+  KernelMedium,
+  type JournalCompactionResult,
+  type KernelPruneOptions,
+  type WorkspaceArbiterClient,
+} from "@xioflow/kernel";
 
 import {
   connectWorkspaceMedium,
@@ -272,11 +279,13 @@ type PruneCounts = Readonly<{
   deletedForks: number;
   deletedLogs: number;
   freedBytes: number;
+  journalCompaction?: JournalCompactionResult;
 }>;
 
 /**
- * `xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--all] [--json]`.
- * Reaps expired artifacts, blobs, forks, and logs without stealing live session locks.
+ * `xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--keep-ops <n>] [--no-compact] [--vacuum] [--all] [--json]`.
+ * Reaps expired artifacts, blobs, forks, and logs and runs crash-consistent SQLite journal
+ * compaction + WAL checkpoint without stealing live session locks.
  */
 async function handlePrune(
   args: readonly string[],
@@ -289,6 +298,9 @@ async function handlePrune(
   let workspace = defaultCwd;
   let explicitDomain: string | undefined;
   let maxAgeHours = 24;
+  let keepOps: number | undefined;
+  let compactJournal = true;
+  let vacuum: boolean | "auto" = "auto";
   let scanAllSessions = false;
   let asJson = false;
 
@@ -302,6 +314,14 @@ async function handlePrune(
       maxAgeHours = Number(args[++i]!);
     } else if (arg.startsWith("--max-age-hours=")) {
       maxAgeHours = Number(arg.slice("--max-age-hours=".length));
+    } else if (arg === "--keep-ops" && i + 1 < args.length) {
+      keepOps = Number(args[++i]!);
+    } else if (arg.startsWith("--keep-ops=")) {
+      keepOps = Number(arg.slice("--keep-ops=".length));
+    } else if (arg === "--no-compact") {
+      compactJournal = false;
+    } else if (arg === "--vacuum") {
+      vacuum = true;
     } else if (arg === "--all") {
       scanAllSessions = true;
     } else if (arg === "--json") {
@@ -316,7 +336,17 @@ async function handlePrune(
     writeErr("Error: --max-age-hours must be a non-negative number.\n");
     return 1;
   }
+  if (keepOps !== undefined && (!Number.isFinite(keepOps) || keepOps < 0 || !Number.isInteger(keepOps))) {
+    writeErr("Error: --keep-ops must be a non-negative integer.\n");
+    return 1;
+  }
   const maxAgeMs = Math.round(maxAgeHours * 60 * 60 * 1000);
+  const pruneOptions: KernelPruneOptions = {
+    maxAgeMs,
+    compactJournal,
+    vacuum,
+    ...(keepOps !== undefined ? { minRetainedOperations: keepOps, maxRetainedOperations: keepOps } : {}),
+  };
 
   let totals = {
     deletedArtifacts: 0,
@@ -324,6 +354,10 @@ async function handlePrune(
     deletedForks: 0,
     deletedLogs: 0,
     freedBytes: 0,
+    compactedOperations: 0,
+    compactedJournalEvents: 0,
+    walCheckpointedDomains: 0,
+    vacuumedDomains: 0,
   };
   let prunedDomains = 0;
   let skippedLiveDomains = 0;
@@ -335,6 +369,12 @@ async function handlePrune(
     totals.deletedForks += part.deletedForks ?? 0;
     totals.deletedLogs += part.deletedLogs ?? 0;
     totals.freedBytes += part.freedBytes ?? 0;
+    if (part.journalCompaction) {
+      totals.compactedOperations += part.journalCompaction.deletedOperations;
+      totals.compactedJournalEvents += part.journalCompaction.deletedJournalEvents;
+      if (part.journalCompaction.walCheckpointed) totals.walCheckpointedDomains += 1;
+      if (part.journalCompaction.vacuumed) totals.vacuumedDomains += 1;
+    }
   };
 
   try {
@@ -342,12 +382,12 @@ async function handlePrune(
       const isMedium = fs.existsSync(path.join(explicitDomain, "arbiter.json"))
         || fs.existsSync(path.join(explicitDomain, "blobs"));
       if (isMedium) {
-        const res = await pruneSharedMediumDomain(workspace, explicitDomain, maxAgeMs, env);
+        const res = await pruneSharedMediumDomain(workspace, explicitDomain, pruneOptions, env);
         if (!res.skipped) prunedDomains += 1;
         accumulate(res);
         details.push({ domainPath: explicitDomain, kind: "medium", ...res });
       } else {
-        const res = pruneClosedSessionDomain(explicitDomain, maxAgeMs);
+        const res = pruneClosedSessionDomain(explicitDomain, pruneOptions);
         if (res.skippedLive) {
           skippedLiveDomains += 1;
         } else if (!res.skipped) {
@@ -358,7 +398,7 @@ async function handlePrune(
       }
     } else {
       const sharedDomainPath = resolveSharedWorkspaceDomainPath(workspace, env);
-      const mediumRes = await pruneSharedMediumDomain(workspace, sharedDomainPath, maxAgeMs, env);
+      const mediumRes = await pruneSharedMediumDomain(workspace, sharedDomainPath, pruneOptions, env);
       if (!mediumRes.skipped) prunedDomains += 1;
       accumulate(mediumRes);
       if (!mediumRes.skipped) {
@@ -371,7 +411,7 @@ async function handlePrune(
         scanAllSessions || path.basename(domainPath).startsWith(`${wsBase}-`),
       );
       for (const domainPath of candidates) {
-        const res = pruneClosedSessionDomain(domainPath, maxAgeMs);
+        const res = pruneClosedSessionDomain(domainPath, pruneOptions);
         if (res.skippedLive) {
           skippedLiveDomains += 1;
         } else if (!res.skipped) {
@@ -385,6 +425,7 @@ async function handlePrune(
     const report = {
       workspaceRoot: workspace,
       maxAgeHours,
+      compactJournal,
       prunedDomains,
       skippedLiveDomains,
       ...totals,
@@ -394,11 +435,14 @@ async function handlePrune(
     if (asJson) {
       write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
+      const compactSummary = compactJournal
+        ? `, compacted ${totals.compactedOperations} ops / ${totals.compactedJournalEvents} events`
+        : "";
       write(
         `${s.success("✔")} pruned ${prunedDomains} domain(s)`
           + `${skippedLiveDomains > 0 ? `, skipped ${skippedLiveDomains} live domain(s)` : ""}: `
           + `${totals.deletedArtifacts} artifacts, ${totals.deletedBlobs} blobs, `
-          + `${totals.deletedForks} forks, ${totals.deletedLogs} logs (${totals.freedBytes} bytes freed)\n`,
+          + `${totals.deletedForks} forks, ${totals.deletedLogs} logs${compactSummary} (${totals.freedBytes} bytes freed)\n`,
       );
     }
     return 0;
@@ -411,7 +455,7 @@ async function handlePrune(
 async function pruneSharedMediumDomain(
   workspace: string,
   domainPath: string,
-  maxAgeMs: number,
+  pruneOptions: KernelPruneOptions,
   env: NodeJS.ProcessEnv,
 ): Promise<{
   skipped?: boolean;
@@ -419,13 +463,14 @@ async function pruneSharedMediumDomain(
   deletedBlobs: number;
   deletedForks: number;
   freedBytes: number;
+  journalCompaction?: JournalCompactionResult;
 }> {
   const status = await inspectWorkspaceArbiter(workspace, { domainPath, env });
   const dbExists = fs.existsSync(path.join(domainPath, "domain.db"));
   if (status.state === "live") {
     const medium = await connectWorkspaceMedium(workspace, { domainPath, mode: "arbiter" });
     try {
-      const res = await (medium as WorkspaceArbiterClient).prune({ maxAgeMs });
+      const res = await (medium as WorkspaceArbiterClient).prune(pruneOptions);
       return res;
     } finally {
       await medium.close();
@@ -436,7 +481,7 @@ async function pruneSharedMediumDomain(
   }
   const medium = await KernelMedium.open(workspace, { domainPath });
   try {
-    return medium.prune({ maxAgeMs });
+    return medium.prune(pruneOptions);
   } finally {
     await medium.close();
   }
@@ -444,7 +489,7 @@ async function pruneSharedMediumDomain(
 
 function pruneClosedSessionDomain(
   domainPath: string,
-  maxAgeMs: number,
+  pruneOptions: KernelPruneOptions,
 ): PruneCounts & Readonly<{ skipped?: boolean; skippedLive?: boolean }> {
   const dbPath = path.join(domainPath, "domain.db");
   if (!fs.existsSync(dbPath)) {
@@ -465,7 +510,15 @@ function pruneClosedSessionDomain(
     throw err;
   }
   try {
-    const res = pruneDomainStorage({ domain, domainPath, maxAgeMs });
+    const res = pruneDomainStorage({
+      domain,
+      domainPath,
+      maxAgeMs: pruneOptions.maxAgeMs,
+      compactJournal: pruneOptions.compactJournal,
+      minRetainedOperations: pruneOptions.minRetainedOperations,
+      maxRetainedOperations: pruneOptions.maxRetainedOperations,
+      vacuum: pruneOptions.vacuum,
+    });
     return { ...res, deletedBlobs: 0 };
   } finally {
     domain.close();
@@ -630,8 +683,9 @@ function kernelHelp(env: NodeJS.ProcessEnv, s: CliStyle): string {
     "    Inspect or manage the workspace UDS Micro-Arbiter (xio-arbiter/1), native",
     "    xio-reaper/1 protocol scope, and available OS write-confinement drivers.",
     "",
-    `  ${s.bold("xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--all] [--json]")}`,
-    "    Reap expired artifacts, blobs, orphaned transaction forks, and unretained logs.",
+    `  ${s.bold("xio kernel prune [--workspace <dir>] [--domain <path>] [--max-age-hours <n>] [--keep-ops <n>] [--no-compact] [--vacuum] [--all] [--json]")}`,
+    "    Reap expired artifacts, blobs, orphaned transaction forks, and unretained logs,",
+    "    and run crash-consistent SQLite journal compaction + WAL checkpoint by default.",
     "",
     `  ${s.bold("xio kernel adjudicate <opId> [options]")}`,
     "    Resolve an indeterminate operation, releasing its retained leases under an",

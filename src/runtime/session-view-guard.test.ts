@@ -192,4 +192,27 @@ describe("SessionView causal read/edit/write guard", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("enforces configurable SessionView memory bounds (maxTrackedFiles / maxTotalExcerptBytes) and reports totalExcerptBytes", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "xio-session-view-bounds-"));
+    try {
+      for (const name of ["a.ts", "b.ts", "c.ts"]) {
+        await writeFile(path.join(root, name), `export const file = "${name}";\n`, "utf8");
+      }
+      const readSet = new FileReadSet({ maxTrackedFiles: 2, maxTotalExcerptBytes: 1024 });
+      const tools = createBuiltinTools({ cwd: root, workspaceRoot: root, readSet });
+      const read = toolByName(tools, "read");
+
+      await runTool(read, { path: "a.ts" }, "r1");
+      await runTool(read, { path: "b.ts" }, "r2");
+      await runTool(read, { path: "c.ts" }, "r3");
+
+      const stats = await readSet.causalStats(root);
+      expect(stats.trackedFiles).toBe(2);
+      expect(stats.totalExcerptBytes).toBeGreaterThan(0);
+      expect(stats.totalExcerptBytes).toBeLessThanOrEqual(1024);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

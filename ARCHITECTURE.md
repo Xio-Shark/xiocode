@@ -1,12 +1,14 @@
 # XioCode 架构：产品如何装配在 xioflow 内核上
 
 > 本文只写 **xiocode 怎样使用内核**。内核自身的协议、契约与状态机以内核仓为唯一权威：
-> [`Xio-Shark/xioflow` → ARCHITECTURE.md](https://github.com/Xio-Shark/xioflow/blob/main/ARCHITECTURE.md)。
+> [`Xio-Shark/xioflow` → docs/ARCHITECTURE.md](https://github.com/Xio-Shark/xioflow/blob/main/docs/ARCHITECTURE.md)、
+> [`spec/kernel-abi-v1.md`](https://github.com/Xio-Shark/xioflow/blob/main/spec/kernel-abi-v1.md) 与
+> [`spec/current-contract.md`](https://github.com/Xio-Shark/xioflow/blob/main/spec/current-contract.md)。
 > 这里此前是一份内核规范的旧拷贝（四协议、八契约、`stopped: boolean`、`accurateStartTime`），
 > 与 0.2.0 起的实际 API 不一致，已删除，避免出现第二份真相源。
 
-依赖版本：`@xioflow/kernel`（本地 `file:../xioflow`，v2 LLM-OS Medium `<=15` 根导出符号契约）。代码入口：`src/runtime/process/`（内核会话、进程执行与 `kernel-medium-bridge.ts` 媒介桥接）、
-`src/runtime/file-read-set.ts`（`SessionView` 因果读集与 Early Cutoff）、`src/runtime/kernel-binding.ts`（会话层接线）、
+依赖版本：`@xioflow/kernel`（本地 `file:../xioflow`，Kernel ABI v1 / `<=15` 根导出符号契约）。代码入口：`src/runtime/process/`（内核会话、进程执行与 `kernel-medium-bridge.ts` 媒介桥接）、
+`src/runtime/file-read-set.ts`（`SessionView` 因果读集、Early Cutoff 与可配置内存边界）、`src/runtime/kernel-binding.ts`（会话层接线）、
 `extensions/xio-sandbox/src/direct-gate.ts`（回滚）、`extensions/xio-hygiene/src/kernel-stdio-transport.ts`（MCP）。
 
 ---
@@ -20,8 +22,9 @@
 | 一次用户 prompt（turn） | 一个 Run | `beginTurn` / `endTurn`，按完成协议上报 succeeded / failed / cancelled |
 | done-contract 结论 | `XIOCODE_ACCEPTANCE` journal 事实 | 验收失败让 Run 记为 failed，执行事实与业务验收分开 |
 | done-contract 每条命令的结果 | 带读集证据的 process Operation + `XIOCODE_EVIDENCE` journal 事实（命令指纹 → opId、是否通过） | 命令以 `trackReads: { mode: "auto" }` 运行（优先内核原生 VFS 追踪，回退 `atime`）。下次验收前先问内核这份结果是否还有效：上次通过且证据为 `fresh` 就沿用、不重跑；`stale` / `unknown` 都重跑。结论旁的说明由 harness 渲染（`onEvidence`），不进模型上下文。Python 运行器会把字节码缓存指到空目录并声明已排除 stat 缓存；其他命令只有在工作区完全没变时才会沿用 |
-| 内置 `read` / `edit` / `write` / `bash` 的文件因果守卫 | `SessionView`（`src/runtime/file-read-set.ts`） | `read` 记录文件版本快照与局部切片顶层符号；`edit` 校验外部脏改（启用注释剥离与 Symbol-Slice Early Cutoff，不重叠的外部改动直接放行），冲突时返回紧凑 `compactDiff` 与 `Fix:` 指引；`write` 整文件覆盖要求精确版本一致防静默丢改动；`bash` 结束后输出一次性紧凑漂移提示 |
-| 跨进程共享工作区仲裁 | `connectWorkspace` / `WorkspaceArbiterClient`（`xio-arbiter/1`） | 按需驻留的 UDS Micro-Arbiter（`xio kernel arbiter [--ensure|--shutdown]` 与 `/kernel` 可查看状态） |
+| 内置 `read` / `edit` / `write` / `bash` 的文件因果守卫 | `SessionView`（`src/runtime/file-read-set.ts`） | `read` 记录文件版本快照与局部切片顶层符号；`edit` 校验外部脏改（启用注释剥离与 Symbol-Slice Early Cutoff，不重叠的外部改动直接放行），冲突时返回紧凑 `compactDiff` 与 `Fix:` 指引；`write` 整文件覆盖要求精确版本一致防静默丢改动；`bash` 结束后输出一次性紧凑漂移提示；支持 `SessionViewOptions`（`maxTrackedFiles` / `maxTotalExcerptBytes`）内存上限与 `totalExcerptBytes` 统计 |
+| 跨进程共享工作区仲裁与媒介 | `connectWorkspace` / `openWorkspaceMedium` / `WorkspaceArbiterClient`（`xio-arbiter/1`） | 按需驻留的 UDS Micro-Arbiter（`xio kernel arbiter [--ensure|--shutdown]` 与 `/kernel` 可查看状态；支持序列化 `close()`、peer 断连取消 `await`、OS 进程启动时间防 PID 复用）与 Kernel ABI v1 `KernelMedium`（含 `workspace_commit_cas`、`exec` 后台能力与 `await` 组合等待） |
+| 域存储回收与日志压缩 | `ExecutionDomain.compactJournal` / `KernelMedium.prune` / `pruneDomainStorage` | `xio kernel prune [--max-age-hours] [--keep-ops] [--no-compact] [--vacuum]` 与会话内 `/kernel prune` 清理过期 artifacts、blobs、孤儿 fork（严格保护未终结 `TX_COMMITTING` 屏障与持租约 fork）及日志，并默认执行崩溃一致的 SQLite journal 压缩、`PRAGMA wal_checkpoint(TRUNCATE)` 与 `VACUUM`；长会话每完成 250 次操作在轮次边界自动触发安全压缩 |
 | 一条受监督命令 | 一个 process Operation | bash、done-contract、搜索后端、plan dispatch、sandbox 的 git 调用 |
 | 一个 MCP stdio server | 一个 service Operation（`svc-…#n`） | `restart: never`；journal 里只记命令形状，不记 env / 参数值 |
 | 一次权限决策 | `XIOCODE_AUTHORIZATION` journal 事实 | 主语只存指纹；带 toolCallId，可与随后的操作对上 |
@@ -110,5 +113,5 @@ direct 模式的回滚结果如实呈现内核结论：`restored` / `partial`（
 
 ## 7. 相关文档
 
-- 内核规范：xioflow 仓 `ARCHITECTURE.md`（权威）
+- 内核规范：xioflow 仓 `docs/ARCHITECTURE.md`、`spec/kernel-abi-v1.md` 与 `spec/current-contract.md`（权威）
 - 产品目标：[docs/GOAL.md](./docs/GOAL.md)；交付状态：[docs/STATUS.md](./docs/STATUS.md)

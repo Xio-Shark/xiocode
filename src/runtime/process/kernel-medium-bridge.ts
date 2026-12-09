@@ -1,8 +1,9 @@
 /**
- * Bridge to the v2 `@xioflow/kernel` OS medium capabilities:
+ * Bridge to `@xioflow/kernel` Kernel ABI v1 OS medium capabilities:
  * - Confinement driver probing & selection within the <=15 root symbol surface
  * - Native `xio-reaper/1` protocol & VFS tracing introspection
  * - Workspace-scoped UDS Micro-Arbiter (`xio-arbiter/1`) inspection & connection
+ * - Bounded in-process `KernelMedium` opening with journal compaction & memory limits
  *
  * Imports `@xioflow/kernel` (`node:sqlite`); load dynamically from cold-boot paths.
  */
@@ -14,13 +15,44 @@ import path from "node:path";
 
 import {
   connectWorkspace,
+  KernelMedium,
   LandlockConfinementDriver,
   ReaperPlatformDriver,
   WorkspaceArbiterClient,
   type ArbiterManifest,
+  type AwaitSyscallRequest,
+  type AwaitSyscallResult,
   type ConnectWorkspaceOptions,
+  type ExecSyscallRequest,
+  type ExecSyscallResult,
+  type JournalCompactionOptions,
+  type JournalCompactionResult,
+  type KernelCompactionPolicy,
+  type KernelMediumOptions,
+  type KernelMemoryBounds,
+  type KernelPruneOptions,
+  type KernelPruneResult,
   type OsMedium,
+  type VfsTxSyscallRequest,
+  type VfsTxSyscallResult,
 } from "@xioflow/kernel";
+
+export type {
+  AwaitSyscallRequest,
+  AwaitSyscallResult,
+  ExecSyscallRequest,
+  ExecSyscallResult,
+  JournalCompactionOptions,
+  JournalCompactionResult,
+  KernelCompactionPolicy,
+  KernelMediumOptions,
+  KernelMemoryBounds,
+  KernelPruneOptions,
+  KernelPruneResult,
+  OsMedium,
+  VfsTxSyscallRequest,
+  VfsTxSyscallResult,
+};
 
 export type ConfinementDriverName = "sandbox-exec" | "landlock" | "bubblewrap" | "srt";
 
@@ -268,4 +300,16 @@ export async function connectWorkspaceMedium(
   options?: ConnectWorkspaceOptions,
 ): Promise<OsMedium> {
   return connectWorkspace(workspaceRoot, options);
+}
+
+/**
+ * Opens an in-process `KernelMedium` directly (supporting Kernel ABI v1
+ * `exec`, `await`, `vfs_tx` CAS writeback, `blob`, `observe`, `adjudicate`,
+ * plus configurable `compaction` and `limits` memory bounds).
+ */
+export async function openWorkspaceMedium(
+  workspaceRoot: string,
+  options?: Omit<KernelMediumOptions, "workspaceRoot">,
+): Promise<KernelMedium> {
+  return KernelMedium.open(workspaceRoot, options);
 }

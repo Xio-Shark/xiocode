@@ -28,8 +28,10 @@ import {
   ResourceConflictError,
   type AdjudicationRecord,
   type CommitOptions,
-  type EvidenceStatus,
   type CommitResult,
+  type EvidenceStatus,
+  type JournalCompactionOptions,
+  type JournalCompactionResult,
   type KernelRunStatus,
   type Operation,
   type PlatformDriver,
@@ -112,14 +114,25 @@ export type KernelOperationFact = Readonly<{
   result?: Operation["result"];
 }>;
 
+export type KernelSessionPruneOptions = Readonly<{
+  maxAgeMs?: number;
+  /** Also run crash-consistent SQLite journal & historical operation compaction + WAL checkpoint (default true). */
+  compactJournal?: boolean;
+  minRetainedOperations?: number;
+  maxRetainedOperations?: number;
+  vacuum?: boolean | "auto";
+}>;
+
 export type KernelSessionPruneResult = Readonly<{
   deletedArtifacts: number;
   deletedForks: number;
   deletedLogs: number;
   freedBytes: number;
+  journalCompaction?: JournalCompactionResult;
 }>;
 
 const DEFAULT_ARTIFACT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const AUTO_COMPACT_EVERY_OPS = 250;
 
 export class KernelSession {
   readonly sessionId: string;
@@ -142,6 +155,7 @@ export class KernelSession {
   readonly #ephemeral: boolean;
   #turnRunId: string | undefined;
   #sequence = 0;
+  #opsSinceLastCompaction = 0;
   #closed = false;
   #confinement: { driver: string; capabilityId: string; expiresAt: number } | undefined;
 
@@ -247,7 +261,9 @@ export class KernelSession {
     } else {
       store.reportRunSucceeded(runId);
     }
-    return { runId, status: store.getRun(runId)?.status ?? "failed" };
+    const endedStatus = store.getRun(runId)?.status ?? "failed";
+    this.#maybeAutoCompact();
+    return { runId, status: endedStatus };
   }
 
   /** Appends a product fact to the kernel journal, attributed to the current Run. */
@@ -436,6 +452,7 @@ export class KernelSession {
       throw err;
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
+      this.#opsSinceLastCompaction += 1;
     }
   }
 
@@ -484,19 +501,55 @@ export class KernelSession {
   }
 
   /**
-   * Prune expired artifacts, ended/expired fork directories, and unretained expired
-   * background job logs inside this session domain.
+   * Runs crash-consistent, epoch-fenced SQLite journal & historical operation compaction
+   * (`ExecutionDomain.compactJournal`), preserving active runs, unadjudicated indeterminate
+   * operations/leases, unsettled `TX_COMMITTING` barriers, live snapshots, and the `opId`
+   * replay retention window.
    */
-  pruneArtifacts(options?: Readonly<{ maxAgeMs?: number }>): KernelSessionPruneResult {
+  compactJournal(options?: JournalCompactionOptions): JournalCompactionResult {
     this.#assertOpen();
-    const protectedLogPaths = new Set(this.jobs.list().map((job) => path.resolve(job.logPath)));
-    return pruneDomainStorage({
+    const protectedOpIds = new Set(options?.protectedOpIds ?? []);
+    for (const job of this.jobs.list()) {
+      protectedOpIds.add(job.opId);
+    }
+    const protectedArtifactPaths = new Set(options?.protectedArtifactPaths ?? []);
+    for (const job of this.jobs.list()) {
+      protectedArtifactPaths.add(realpathOr(path.resolve(job.logPath)));
+    }
+    this.#opsSinceLastCompaction = 0;
+    return this.#domain.compactJournal({
+      ...options,
+      protectedOpIds,
+      protectedArtifactPaths,
+    });
+  }
+
+  /**
+   * Prune expired artifacts, ended/expired fork directories, and unretained expired
+   * background job logs inside this session domain, and run safe SQLite journal
+   * compaction + WAL checkpoint by default.
+   */
+  pruneArtifacts(options?: KernelSessionPruneOptions): KernelSessionPruneResult {
+    this.#assertOpen();
+    const jobs = this.jobs.list();
+    const protectedLogPaths = new Set(jobs.map((job) => path.resolve(job.logPath)));
+    const protectedOpIds = new Set(jobs.map((job) => job.opId));
+    const result = pruneDomainStorage({
       domain: this.#domain,
       domainPath: this.domainPath,
       maxAgeMs: options?.maxAgeMs,
+      compactJournal: options?.compactJournal,
+      minRetainedOperations: options?.minRetainedOperations,
+      maxRetainedOperations: options?.maxRetainedOperations,
+      vacuum: options?.vacuum,
       activeRunIds: [this.#launchRunId, this.#turnRunId],
+      protectedOpIds,
       protectedLogPaths,
     });
+    if (result.journalCompaction) {
+      this.#opsSinceLastCompaction = 0;
+    }
+    return result;
   }
 
   /**
@@ -543,9 +596,10 @@ export class KernelSession {
     baseSnapshotId: string,
     reason: string,
     keepBaseSnapshot?: boolean,
+    options?: Readonly<{ preserveFork?: boolean }>,
   ): Promise<void> {
     this.#assertOpen();
-    await this.#supervisor.abortWorkspaceTransaction(txId, reason);
+    await this.#supervisor.abortWorkspaceTransaction(txId, reason, options);
     if (keepBaseSnapshot !== true) await this.pruneSnapshots([baseSnapshotId]);
   }
 
@@ -703,6 +757,16 @@ export class KernelSession {
       throw new Error(`kernel session ${this.sessionId} is closed`);
     }
   }
+
+  #maybeAutoCompact(): void {
+    if (this.#closed || this.#opsSinceLastCompaction < AUTO_COMPACT_EVERY_OPS) return;
+    if (this.#domain.isClosed() || this.#domain.isDomainFenced()) return;
+    try {
+      this.compactJournal({ vacuum: "auto", pruneEvictedArtifacts: true });
+    } catch {
+      // Auto-compaction is best-effort housekeeping; never fail a completed turn.
+    }
+  }
 }
 
 type LeaseHolder = Readonly<{ opId: string; name: string; indeterminate: boolean }>;
@@ -746,7 +810,9 @@ export function sanitizeId(value: string): string {
 
 /**
  * Shared storage reaper for XioCode session domains (live session or closed offline prune).
- * Reaps domain-owned expired artifacts plus finished/expired fork trees and unretained background logs.
+ * Reaps domain-owned expired artifacts plus finished/expired fork trees and unretained background logs,
+ * while strictly preserving unsettled `TX_COMMITTING` crash barriers, lease-holding forks, and live runs,
+ * then runs crash-consistent SQLite journal compaction + WAL checkpoint (`ExecutionDomain.compactJournal`).
  */
 export function pruneDomainStorage(input: Readonly<{
   domain: ExecutionDomain;
@@ -754,7 +820,12 @@ export function pruneDomainStorage(input: Readonly<{
   maxAgeMs?: number;
   nowMs?: number;
   activeRunIds?: readonly (string | undefined)[];
+  protectedOpIds?: ReadonlySet<string>;
   protectedLogPaths?: ReadonlySet<string>;
+  compactJournal?: boolean;
+  minRetainedOperations?: number;
+  maxRetainedOperations?: number;
+  vacuum?: boolean | "auto";
 }>): KernelSessionPruneResult {
   const maxAgeMs = Math.max(0, input.maxAgeMs ?? DEFAULT_ARTIFACT_MAX_AGE_MS);
   const now = input.nowMs ?? Date.now();
@@ -784,13 +855,66 @@ export function pruneDomainStorage(input: Readonly<{
     const activeRuns = new Set(
       (input.activeRunIds ?? []).filter((id): id is string => typeof id === "string" && id.length > 0),
     );
+    // Protect forkPath / forkRoot / redo sourceRoot for any unsettled TX_COMMITTING barrier
+    // as well as any fork directory currently holding an active or indeterminate resource lease.
+    const protectedForkRoots = new Set<string>();
+    const txBegunDirs = new Map<string, string[]>();
+    const pendingTxDirs = new Map<string, string[]>();
+    for (const ev of store.getJournalEvents(input.domain.domainId, 0, Number.MAX_SAFE_INTEGER, [
+      "TX_BEGUN",
+      "TX_COMMITTING",
+      "TX_COMMITTED",
+      "TX_ABORTED",
+    ])) {
+      const txId = typeof ev.payload.txId === "string" ? ev.payload.txId : undefined;
+      if (!txId) continue;
+      if (ev.type === "TX_BEGUN") {
+        const dirs: string[] = [];
+        if (typeof ev.payload.forkPath === "string") dirs.push(realpathOr(path.resolve(ev.payload.forkPath)));
+        if (typeof ev.payload.forkRoot === "string") dirs.push(realpathOr(path.resolve(ev.payload.forkRoot)));
+        txBegunDirs.set(txId, dirs);
+      } else if (ev.type === "TX_COMMITTING") {
+        const dirs = [...(txBegunDirs.get(txId) ?? [])];
+        if (typeof ev.payload.sourceRoot === "string") dirs.push(realpathOr(path.resolve(ev.payload.sourceRoot)));
+        pendingTxDirs.set(txId, dirs);
+      } else if (ev.type === "TX_COMMITTED" || ev.type === "TX_ABORTED") {
+        pendingTxDirs.delete(txId);
+      }
+    }
+    for (const dirs of pendingTxDirs.values()) {
+      for (const d of dirs) protectedForkRoots.add(d);
+    }
+    for (const resource of input.domain.getAllocatedResources().keys()) {
+      if (resource.startsWith("workspace:write:")) {
+        protectedForkRoots.add(realpathOr(path.resolve(resource.slice("workspace:write:".length))));
+      } else if (resource.startsWith("workspace:service:")) {
+        protectedForkRoots.add(realpathOr(path.resolve(resource.slice("workspace:service:".length))));
+      }
+    }
+
     for (const entry of fs.readdirSync(forksDir, { withFileTypes: true })) {
       const forkPath = path.join(forksDir, entry.name);
+      const resolvedForkPath = realpathOr(path.resolve(forkPath));
       try {
+        let protectedByBarrierOrLease = false;
+        for (const protectedRoot of protectedForkRoots) {
+          if (
+            protectedRoot === resolvedForkPath
+            || protectedRoot.startsWith(`${resolvedForkPath}${path.sep}`)
+            || resolvedForkPath.startsWith(`${protectedRoot}${path.sep}`)
+          ) {
+            protectedByBarrierOrLease = true;
+            break;
+          }
+        }
+        if (protectedByBarrierOrLease) continue;
+
         const st = fs.lstatSync(forkPath);
         const events = store.getTransactionEvents(input.domain.domainId, entry.name);
         const beginEvt = events.find((e) => e.type === "TX_BEGUN");
         const hasEnded = events.some((e) => e.type === "TX_COMMITTED" || e.type === "TX_ABORTED");
+        const hasUnfinishedCommit = !hasEnded && events.some((e) => e.type === "TX_COMMITTING");
+        if (hasUnfinishedCommit) continue;
         const isCurrentRun = beginEvt?.runId !== undefined && activeRuns.has(beginEvt.runId);
         const orphaned = hasEnded || (!isCurrentRun && (maxAgeMs === 0 || now - st.mtimeMs >= maxAgeMs));
         if (!orphaned) continue;
@@ -818,11 +942,34 @@ export function pruneDomainStorage(input: Readonly<{
     }
   }
 
+  let journalCompaction: JournalCompactionResult | undefined;
+  if (input.compactJournal !== false && !input.domain.isClosed() && !input.domain.isDomainFenced()) {
+    const protectedArtifactPaths = input.protectedLogPaths
+      ? new Set([...input.protectedLogPaths].map((p) => realpathOr(path.resolve(p))))
+      : undefined;
+    journalCompaction = input.domain.compactJournal({
+      maxAgeMs,
+      nowMs: now,
+      ...(input.minRetainedOperations !== undefined ? { minRetainedOperations: input.minRetainedOperations } : {}),
+      ...(input.maxRetainedOperations !== undefined ? { maxRetainedOperations: input.maxRetainedOperations } : {}),
+      ...(input.vacuum !== undefined ? { vacuum: input.vacuum } : {}),
+      ...(input.protectedOpIds ? { protectedOpIds: input.protectedOpIds } : {}),
+      ...(protectedArtifactPaths ? { protectedArtifactPaths } : {}),
+      pruneEvictedArtifacts: true,
+    });
+    const dbBefore = journalCompaction.dbSizeBeforeBytes + journalCompaction.walSizeBeforeBytes;
+    const dbAfter = journalCompaction.dbSizeAfterBytes + journalCompaction.walSizeAfterBytes;
+    if (dbBefore > dbAfter) {
+      freedBytes += dbBefore - dbAfter;
+    }
+  }
+
   return {
     deletedArtifacts: artRes.deleted.length,
     deletedForks,
     deletedLogs,
     freedBytes,
+    ...(journalCompaction ? { journalCompaction } : {}),
   };
 }
 

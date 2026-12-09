@@ -244,7 +244,11 @@ export function registerKernelCommand(host: ExtensionHost, getSession: () => Ker
           return "usage: /kernel prune [maxAgeHours]";
         }
         const res = session.pruneArtifacts({ maxAgeMs: Math.round(hours * 60 * 60 * 1000) });
-        return `Pruned session domain (${hours}h): ${res.deletedArtifacts} artifacts, ${res.deletedForks} forks, ${res.deletedLogs} logs (${res.freedBytes} bytes freed).`;
+        const jc = res.journalCompaction;
+        const compactSummary = jc
+          ? `, compacted ${jc.deletedOperations} ops / ${jc.deletedJournalEvents} events`
+          : "";
+        return `Pruned session domain (${hours}h): ${res.deletedArtifacts} artifacts, ${res.deletedForks} forks, ${res.deletedLogs} logs${compactSummary} (${res.freedBytes} bytes freed).`;
       }
       return await formatKernelStatus(session);
     },

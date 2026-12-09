@@ -483,8 +483,69 @@ describe("KernelSession: identity, snapshots, lifecycle", () => {
       expect(res.deletedForks).toBe(1);
       expect(res.deletedLogs).toBe(1);
       expect(res.freedBytes).toBeGreaterThan(0);
+      expect(res.journalCompaction).toBeDefined();
       expect(fs.existsSync(endedFork)).toBe(false);
       expect(fs.existsSync(orphanLog)).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("compacts historical settled operations while protecting unsettled TX_COMMITTING forks", async () => {
+    const h = await openTemp("compact-session");
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        await h.session.run({
+          command: process.execPath,
+          args: ["-e", `process.stdout.write("step-${i}")`],
+          cwd: h.workspace,
+          output: SMALL,
+        });
+      }
+      // Record an unsettled TX_COMMITTING barrier whose fork must never be pruned.
+      const barrierFork = path.join(h.domainPath, "forks", "tx-barrier");
+      fs.mkdirSync(barrierFork, { recursive: true });
+      fs.writeFileSync(path.join(barrierFork, "redo.txt"), "important\n");
+      const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+      fs.utimesSync(barrierFork, oldTime, oldTime);
+
+      h.session.close();
+      const domain = ExecutionDomain.acquire(h.domainPath, "compact-session");
+      try {
+        domain.getStore().recordJournalEvent({
+          domainId: domain.domainId,
+          type: "TX_BEGUN",
+          payload: { txId: "tx-barrier", root: h.workspace, forkPath: barrierFork, forkRoot: barrierFork },
+          timestamp: oldTime.toISOString(),
+        });
+        domain.getStore().recordJournalEvent({
+          domainId: domain.domainId,
+          type: "TX_COMMITTING",
+          payload: { txId: "tx-barrier", root: h.workspace, sourceRoot: barrierFork },
+          timestamp: oldTime.toISOString(),
+        });
+      } finally {
+        domain.close();
+      }
+
+      const reopened = await KernelSession.open({
+        sessionId: "compact-session",
+        workspaceRoot: h.workspace,
+        domainPath: h.domainPath,
+      });
+      try {
+        const res = reopened.pruneArtifacts({
+          maxAgeMs: 0,
+          minRetainedOperations: 1,
+          maxRetainedOperations: 1,
+        });
+        expect(res.journalCompaction).toBeDefined();
+        expect(res.journalCompaction!.deletedOperations).toBeGreaterThanOrEqual(2);
+        expect(res.journalCompaction!.retainedOperations).toBeGreaterThanOrEqual(1);
+        expect(fs.existsSync(barrierFork)).toBe(true);
+      } finally {
+        reopened.close();
+      }
     } finally {
       h.dispose();
     }

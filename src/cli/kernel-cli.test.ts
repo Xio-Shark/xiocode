@@ -143,16 +143,71 @@ describe("xio kernel", () => {
         skippedLiveDomains: number;
         deletedForks: number;
         deletedLogs: number;
+        compactJournal: boolean;
+        compactedOperations: number;
+        compactedJournalEvents: number;
       };
       expect(parsed.skippedLiveDomains).toBe(1);
       expect(parsed.prunedDomains).toBeGreaterThanOrEqual(1);
       expect(parsed.deletedForks).toBe(1);
       expect(parsed.deletedLogs).toBe(1);
+      expect(parsed.compactJournal).toBe(true);
+      expect(typeof parsed.compactedOperations).toBe("number");
       expect(fs.existsSync(endedFork)).toBe(false);
       expect(fs.existsSync(oldLog)).toBe(false);
       expect(fs.existsSync(liveLog)).toBe(true);
     } finally {
       live.close();
     }
+  });
+
+  it("prune supports --keep-ops compaction and --no-compact", async () => {
+    const root = tempRoot();
+    const ws = path.join(root, "ws");
+    const domainRoot = path.join(root, "kroot");
+    const xioflowHome = path.join(root, "xfhome");
+    fs.mkdirSync(ws, { recursive: true });
+
+    const domPath = path.join(domainRoot, "ws-compact");
+    const dom = ExecutionDomain.acquire(domPath, "compact-cli");
+    try {
+      const store = dom.getStore();
+      const oldTs = new Date(Date.now() - 48 * 60 * 60_000).toISOString();
+      store.saveTask({ id: "t1", domainId: "compact-cli", name: "t1", createdAt: oldTs });
+      store.saveRun({ id: "r1", taskId: "t1", domainId: "compact-cli", owner: "o", status: "running", startedAt: oldTs });
+      for (let i = 1; i <= 4; i += 1) {
+        const opId = `op-${i}`;
+        dom.registerOperationIntent({
+          id: opId, runId: "r1", kind: "process", name: `cmd-${i}`,
+          inputFingerprint: `fp-${i}`, requiredResources: [], status: "pending",
+        });
+        store.recordOperationResult(opId, {
+          kind: "process", status: "succeeded", exitCode: 0, signal: null,
+          stdout: "ok", stderr: "", isTruncated: false, identityVerification: "is_original_process",
+          durationMs: 1, completedAt: oldTs,
+        }, true);
+      }
+      store.reportRunSucceeded("r1");
+    } finally {
+      dom.close();
+    }
+
+    const env = { ...process.env, XIOCODE_KERNEL_DOMAIN_ROOT: domainRoot, XIOFLOW_RUNTIME_HOME: xioflowHome };
+    const noCompact = await cli(["prune", "--domain", domPath, "--no-compact", "--max-age-hours", "0", "--json"], env);
+    expect(noCompact.code).toBe(0);
+    const noCompactJson = JSON.parse(noCompact.out) as { compactJournal: boolean; compactedOperations: number };
+    expect(noCompactJson.compactJournal).toBe(false);
+    expect(noCompactJson.compactedOperations).toBe(0);
+
+    const compacted = await cli(["prune", "--domain", domPath, "--keep-ops", "1", "--max-age-hours", "0", "--json"], env);
+    expect(compacted.code).toBe(0);
+    const compactedJson = JSON.parse(compacted.out) as {
+      compactJournal: boolean;
+      compactedOperations: number;
+      compactedJournalEvents: number;
+    };
+    expect(compactedJson.compactJournal).toBe(true);
+    expect(compactedJson.compactedOperations).toBe(3);
+    expect(compactedJson.compactedJournalEvents).toBeGreaterThan(0);
   });
 });

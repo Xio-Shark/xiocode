@@ -4,12 +4,17 @@ import path from "node:path";
 import type {
   MutationValidationFailure,
   SessionView as KernelSessionView,
+  SessionViewOptions,
   StaleReadNotice,
 } from "@xioflow/kernel";
 
 import { resolveWriteQueueKey } from "./file-write-queue.ts";
 
-type SessionViewConstructor = new (workspaceRoot: string, sessionId?: string) => KernelSessionView;
+type SessionViewConstructor = new (
+  workspaceRoot: string,
+  sessionId?: string,
+  options?: SessionViewOptions,
+) => KernelSessionView;
 
 let sessionViewCtorPromise: Promise<SessionViewConstructor | null> | undefined;
 
@@ -58,7 +63,12 @@ export type ValidateMutationOptions = Readonly<{
 export class FileReadSet {
   readonly #keys = new Set<string>();
   readonly #views = new Map<string, KernelSessionView>();
+  readonly #viewOptions: SessionViewOptions | undefined;
   #defaultWorkspaceRoot: string | undefined;
+
+  constructor(options?: SessionViewOptions) {
+    this.#viewOptions = options;
+  }
 
   async #viewFor(workspaceRoot?: string): Promise<KernelSessionView | null> {
     const root = workspaceRoot ?? this.#defaultWorkspaceRoot;
@@ -77,7 +87,7 @@ export class FileReadSet {
     const Ctor = await loadSessionViewCtor();
     if (!Ctor) return null;
     try {
-      const created = new Ctor(resolvedRoot, "xiocode-session");
+      const created = new Ctor(resolvedRoot, "xiocode-session", this.#viewOptions);
       this.#views.set(resolvedRoot, created);
       this.#views.set(created.workspaceRoot, created);
       return created;
@@ -150,9 +160,11 @@ export class FileReadSet {
     }
   }
 
-  async causalStats(workspaceRoot?: string): Promise<{ trackedFiles: number; earlyCutoffHits: number }> {
+  async causalStats(
+    workspaceRoot?: string,
+  ): Promise<{ trackedFiles: number; earlyCutoffHits: number; totalExcerptBytes: number }> {
     const view = await this.#viewFor(workspaceRoot);
-    return view ? view.getStats() : { trackedFiles: 0, earlyCutoffHits: 0 };
+    return view ? view.getStats() : { trackedFiles: 0, earlyCutoffHits: 0, totalExcerptBytes: 0 };
   }
 
   clear(): void {

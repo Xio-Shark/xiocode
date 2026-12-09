@@ -51,6 +51,8 @@ export type {
   KernelOperationFact,
   KernelRunEnd,
   KernelSession,
+  KernelSessionPruneOptions,
+  KernelSessionPruneResult,
   KernelTurnOutcome,
 } from "./kernel-session.ts";
 
