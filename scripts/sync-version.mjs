@@ -16,7 +16,7 @@ if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
   throw new Error(`unexpected package version: ${String(version)}`);
 }
 
-for (const file of ["README.md", "README.zh-CN.md"]) {
+for (const file of ["README.md", "README.en.md"]) {
   const target = path.join(root, file);
   let text = readFileSync(target, "utf8");
   const before = text;

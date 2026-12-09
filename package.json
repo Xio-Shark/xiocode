@@ -41,7 +41,7 @@
     "test:visual:update": "vitest run src/tui/visual-baseline.test.ts -u",
     "test:visual:web": "node ./scripts/web-visual-baseline.mjs",
     "test:web": "python3 ./scripts/web-behaviour-check.py",
-    "version": "node ./scripts/sync-version.mjs && git add README.md README.zh-CN.md",
+    "version": "node ./scripts/sync-version.mjs && git add README.md README.en.md",
     "release:patch": "npm version patch -m \"chore: bump version to %s\"",
     "release:minor": "npm version minor -m \"chore: bump version to %s\"",
     "release:major": "npm version major -m \"chore: bump version to %s\""

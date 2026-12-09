@@ -1,9 +1,8 @@
 # XioCode 🦈
 
-> A local-first terminal coding agent engineered for safety, recoverability, and cost transparency.  
-> Direct official LLM endpoints, turn-by-turn file rollbacks, and crash-resilient session persistence.
+本地优先的终端 AI 编程助手，直连官方模型接口，具备内核级进程监督、按轮文件回滚与崩溃续跑能力。
 
-[English](./README.md) | [简体中文](./README.zh-CN.md)
+[English](./README.en.md)
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg)](https://www.typescriptlang.org/)
 [![Node](https://img.shields.io/badge/Node.js-22.13%2B-green.svg)](https://nodejs.org/)
@@ -11,150 +10,116 @@
 [![Version](https://img.shields.io/badge/version-1.6.0-informational.svg)](./package.json)
 [![CI](https://github.com/Xio-Shark/xiocode/actions/workflows/ci.yml/badge.svg)](https://github.com/Xio-Shark/xiocode/actions/workflows/ci.yml)
 
----
+## 主要特性
 
-## Features
+- **基于 xioflow 内核的进程与文件监督**：所有受监督命令和 MCP 服务运行在 [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow)（Kernel ABI v1）上。启动前先记账，退出或取消时由驱动确认整棵进程树停下再释放租约，崩溃重启后自动核验遗留进程，并支持 `xio kernel prune` / `/kernel prune` 安全压缩 SQLite 日志与 WAL。详细接线见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+- **按轮快照与文件回滚**：每轮修改前自动记录轻量快照，随时用 `/rollback turn` 撤销上一轮改动，或用 `/rollback` 回到会话基线，不影响你原本未提交的代码。开启 `/confine on` 后可按平台启用 `sandbox-exec`（macOS）或 `landlock` / `bubblewrap` / `srt`（Linux）写入限制。
+- **因果防脏改与并行编辑**：内置 `read` / `edit` / `write` / `bash` 通过内核 `SessionView` 跟踪已读文件版本，磁盘被外部改动时会附紧凑 diff 拦下误写，注释或无关符号改动自动放行；多个独立任务可通过 `parallel_edit` 在隔离分叉中并发修改并做冲突校验。
+- **后台服务与跨进程仲裁**：开发服务器和 watcher 通过 `bash`（`background: true`）作为内核常驻服务启动，由 `jobs` 工具查看输出与停止，会话结束自动清理。需要多客户端共享工作区时可通过 `xio kernel arbiter` 管理本机 UDS 仲裁器。
+- **失败教训沉淀与下游引用提示**：执行 `/rollback` 或 `!` 强干预后会把踩坑结论记为项目规则，避免后续轮次重复犯错；每次编辑后自动提取改动的导出符号并检查下游调用方。
+- **断点续跑**：对话历史、工具调用与执行账本持续写入本地，终端关闭或意外中断后执行 `xio resume` 即可接着跑，已中断的工具调用会自动回填内核记录的真实状态。
+- **直连官方模型与实时计费**：直接调用 DeepSeek、通义千问（DashScope）、硅基流动、智谱 GLM、Anthropic Claude、OpenAI、Google Gemini 官方端点，按真实 Token 用量与内置价目表（支持 `config.toml` 自定义）在终端状态栏和 Web 控制台实时算账。
+- **终端 TUI + 本地 Web 控制台**：自带高响应终端界面（语法高亮、`@` 文件引用、命令面板、历史搜索）和零依赖本地 Web 控制台（`xio web`），方便回看完整工具调用链路、Diff 与时间线。
+- **串行化浏览器 MCP 操作**：同一浏览器驱动（如 Playwright）的 MCP 工具共享串行队列，`navigate → click → type` 可以在一轮内按序跑完。配置说明见 [docs/browser-mcp.md](./docs/browser-mcp.md)。
 
-- **Granular Workspace Rollbacks**: Automatically captures lightweight workspace snapshots before edits. Revert changes turn-by-turn (`/rollback turn`) or to the session baseline (`/rollback`) without disturbing unrelated uncommitted local diffs.
-- **Project Immunity Engine**: Turns a `/rollback` or a `! hard steer` into a persisted project-level constraint that is injected into later turns, so a rejected approach is not repeated.
-- **Blast Radius Probe**: After each edit, extracts the changed exported symbols using per-language patterns and searches the workspace for downstream references, reporting callers that may need updating.
-- **Speculative Worktree Racing (experimental)**: Runs candidate solutions in isolated Git worktrees and arbitrates between them by minimal diff, fastest pass, or highest score. The engine is exported as a library and is not yet reachable from the default agent loop.
-- **Crash-Resilient State Persistence**: Conversations, task graphs, and execution states are incrementally journaled locally. Resume any interrupted session seamlessly via `xio resume`.
-- **Native Multi-Model Integration**: Connects directly to official provider APIs including DeepSeek, Qwen (Aliyun DashScope), SiliconFlow, Zhipu AI (GLM), Anthropic Claude, OpenAI, and Google Gemini. No proxy servers required.
-- **Real-Time Token & Cost Metering**: Turn-by-turn expenditure calculation based on actual token usage and versioned pricing tables (with config.toml override support), displayed in the status bar and web console.
-- **Dual Interface Modes**: Full-featured terminal TUI with syntax highlighting, fuzzy search, and command palette, alongside a zero-dependency local Web console (`xio web`) for visual timeline inspections.
-- **Built-in Execution Guardrails**: Intercepts destructive shell commands and unsafe file mutations, requiring explicit user authorization before execution.
-- **Ordered Browser Actions over MCP**: MCP browser tools from one driver (e.g. Playwright) share a serial queue, so a whole `navigate → click → type` sequence runs in one model round trip instead of racing in parallel. Setup, measured costs, and the extension-bridge login path: [docs/browser-mcp.md](./docs/browser-mcp.md).
-- **Kernel-Backed Process Layer (xioflow v2 Medium)**: supervised commands run on the embeddable [`@xioflow/kernel`](https://github.com/Xio-Shark/xioflow) v2 LLM-OS Medium — process intent recorded before spawn, stop confirmed by the driver before leases are released, per-stream truncation with spill artifacts, crash-recovery adjudication, and optional workspace UDS Micro-Arbiter (`connectWorkspace` / `xio-arbiter/1`) with `xio-reaper/1` protocol introspection. `SessionView` (`FileReadSet`) adds causal stale-read protection and AST symbol-slice Early Cutoff across `read` / `edit` / `write` / `bash`, done-contract checks reuse `trackReads` (`mode: "auto"`) evidence, OS write confinement probes `sandbox-exec` (macOS) and `landlock` → `bubblewrap` → `srt` (Linux), direct-mode `/rollback` uses kernel snapshots, and approvals are journaled (see [ARCHITECTURE.md](./ARCHITECTURE.md)). Set `XIOCODE_PROCESS_KERNEL=0` to execute commands on the built-in supervisor instead. Processes a command leaves running are stopped when it ends; dev servers and watchers run as kernel-supervised background jobs (`bash` with `background: true`, managed with the `jobs` tool).
+## 安装
 
----
-
-## Requirements
-
-- **Node.js**: 22.13.0 or higher
-- **OS**: macOS, Linux, Windows (WSL)
-
-The kernel store uses `node:sqlite`, which is why Node.js 22.13+ is required. `XIOCODE_PROCESS_KERNEL=0` switches command execution to the built-in supervisor; rollback, recovery and the journal stay on the kernel.
+需要 **Node.js 22.13 或更新版本**（内核账本使用内置 `node:sqlite`），支持 macOS、Linux 与 Windows（WSL）。
 
 ```bash
-# Recommended: Automated installer
+# 一键安装脚本
 curl -fsSL https://raw.githubusercontent.com/Xio-Shark/xiocode/main/install.sh | bash
 
-# Or install globally via npm
+# 或使用 npm 全局安装
 npm install -g @xioshark/xiocode
 ```
 
-Pin a specific version:
+安装指定版本：
+
 ```bash
 export XIO_INSTALL_VERSION=1.6.0
 curl -fsSL https://raw.githubusercontent.com/Xio-Shark/xiocode/main/install.sh | bash
 ```
 
-Once installed, use either `xio` or `xiocode`.
+安装完成后即可运行 `xio` 或 `xiocode`。如需把命令执行临时切回内置 supervisor，设置环境变量 `XIOCODE_PROCESS_KERNEL=0`。
 
----
+## 快速上手
 
-## Quickstart
+在任意项目目录下启动：
 
-### 1. Launch a Session
-Run inside any project directory:
 ```bash
 xio
 ```
 
-### 2. Connect Your Provider
-On first launch, run:
+首次运行输入 `/connect` 选择模型提供商并填入 API Key（凭证本地保存在 `~/.xiocode/`），然后直接描述你的任务：
+
 ```text
-/connect
-```
-Select your provider and input your API key. Credentials are encrypted and stored locally under `~/.xiocode/`—never transmitted to third-party relays.
-
-### 3. Assign Tasks
-Describe your requirements directly in the prompt:
-```text
-> Implement a JWT authentication middleware with refresh token rotation and write comprehensive unit tests.
+> 给用户认证模块加上 JWT 刷新逻辑，并补齐单元测试
 ```
 
-**Workflow Tips**:
-- **Interrupt & Steer**: Press Enter or prefix with `!message` during generation to adjust instructions mid-flight.
-- **Context Pinning**: Type `@` to fuzzy-search and inject relevant files into context.
-- **Help Sheet**: Press `?` on an empty line to view keybindings.
+常用操作：
 
----
+- **运行中插话**：生成期间直接回车发送补充指示，或输入 `!指示` 立即打断改向；
+- **引用文件**：输入 `@` 模糊搜索项目文件加入上下文；
+- **查看快捷键**：空输入行按 `?` 打开键位说明。
 
-## Core Workflows
+### 常用工作流
 
-### Reverting Changes (Rollback)
-| Command | Scope | Description |
-| :--- | :--- | :--- |
-| `/rollback turn` | Single Turn | Reverts only files modified in the latest prompt, preserving existing local diffs |
-| `/rollback` | Entire Session | Reverts all files modified throughout the session back to the initial baseline |
-
-### Resuming Work (Resume)
-If a session terminates unexpectedly due to battery drain, terminal closure, or `SIGINT`:
 ```bash
-xio resume        # Restores the session with full context, task lists, and history
+xio resume        # 恢复上次中断的会话
+xio web           # 打开本地 Web 控制台（默认 http://127.0.0.1:3080，端口被占时自动顺延）
+xio doctor        # 检查 Node、xioflow 内核驱动、写入隔离、配置和模型连通性
+xio kernel prune  # 清理过期产物、孤儿分叉并安全压缩 SQLite 日志
 ```
 
-### Local Web Console
-```bash
-xio web           # Launches the lightweight visual console at http://localhost:3080
-```
-Inspect model interactions, tool call arguments, execution output, and timeline progression.
-If 3080 is taken, `xio web` scans up to ten ports and reports the one it used; pass
-`--strict-port` to fail instead, or `--port 0` to let the OS choose.
+### 语言与配色
 
-### Language and Theme
-The terminal UI and the web console share one copy table and one colour palette:
+终端界面与 Web 控制台共用同一套语言和主题配置（写入 `~/.xiocode/config.toml`）：
+
 ```toml
 [ui]
-language = "zh"   # "zh" (default) or "en"; the web console re-reads it on reload
-theme = "light"   # groknight | light | claude | minimal | nord; written by /theme
+language = "zh"   # "zh"（默认）或 "en"
+theme = "light"   # groknight | light | claude | minimal | nord，也可在会话内用 /theme 切换
 ```
-Without a saved theme, `xio` asks the terminal for its background colour at start and picks `light` or the dark default; `xio doctor` shows what it detected. `XIO_THEME` overrides both. `NO_COLOR` turns colour off for both front ends; the boot splash is opt-in with `XIO_SPLASH=1`.
 
-Approvals list their choices (allow once, allow for the session where it is safe, deny, deny and tell the model why); Esc always declines.
+未配置主题时，启动会自动检测终端背景色选择浅色或深色。`XIO_THEME` 可覆盖主题，`NO_COLOR` 关闭色彩输出，`XIO_SPLASH=1` 显示启动像素图。
 
----
+## 命令参考
 
-## Command Reference
+### CLI 命令
 
-### CLI Commands
-| Command | Description |
+| 命令 | 说明 |
 | :--- | :--- |
-| `xio` | Launch the interactive terminal coding environment |
-| `xio "task description"` | Execute a one-shot task and exit upon completion |
-| `xio resume` | Resume the most recent active or interrupted session |
-| `xio resume --prune` | Preview old sessions without a prompt; add `--yes` to delete, skipping worktrees and active sessions |
-| `xio web` | Launch the local ink/paper/ember web run-log console (`http://localhost:3080`; next free port if busy, `--strict-port` to refuse; live model/effort switching, archive toggle, and kernel badge) |
-| `xio doctor` | Diagnose Node, `@xioflow/kernel` driver & confinement, configuration, terminal theme, and API connectivity (`--offline` skips probes) |
-| `xio models` | Display provider/model ids, unit pricing, the endpoint each model is called on, configuration status, and models the provider no longer lists (`[offline]`; `--refresh` updates the saved lists) |
-| `xio kernel` | Inspect execution domains (`status [--all]`), manage the workspace UDS Micro-Arbiter (`arbiter [--ensure\|--shutdown]`), or adjudicate indeterminate operations (`adjudicate <opId>`) |
+| `xio` | 启动交互式终端界面 |
+| `xio "任务描述"` | 单次执行任务后退出（等同于 `xio -p "任务描述"`） |
+| `xio resume` | 恢复最近一次会话（`--list` 列表选择，`--prune --yes` 清理空会话，`--delete <id>` 删除） |
+| `xio web` | 启动本地 Web 控制台（`--port 0` 随机端口，`--strict-port` 端口冲突时报错） |
+| `xio doctor` | 一键诊断 Node、`@xioflow/kernel` 驱动与隔离、配置、主题与模型连通性（`--offline` 跳过联网） |
+| `xio models` | 查看已配置模型、单价与接口状态（`--refresh` 刷新模型列表） |
+| `xio kernel` | 查看执行域（`status [--all]`）、管理仲裁器（`arbiter [--ensure\|--shutdown]`）、清理并压缩日志（`prune [--max-age-hours <n>] [--keep-ops <n>] [--no-compact] [--vacuum]`）或裁决未决操作（`adjudicate <opId>`） |
 
-### In-Session Slash Commands
-| Command | Description |
+### 会话内指令
+
+| 指令 | 说明 |
 | :--- | :--- |
-| `/connect` | Configure or switch provider API credentials |
-| `/model` | Change active model on the fly |
-| `/rollback turn` | Undo file changes made during the latest turn |
-| `/rollback` | Undo all file changes made in the current session |
-| `/immunity` | View or clear distilled negative project constraints (`/immunity [clear]`) |
-| `/race` | Show experimental worktree racing engine status (not wired into the default loop) |
-| `/compact` | Compress conversation history to optimize context window |
-| `/theme` | Show or switch the colour theme (saved to `[ui] theme`) |
-| `/clear` | Clear screen buffer and redraw active turn |
-| `/help` | Display shortcuts and command manual |
+| `/connect` | 配置或切换模型提供商 API Key |
+| `/model` | 动态切换当前会话模型 |
+| `/rollback [turn]` | 撤销上一轮（`turn`）或整次会话的文件改动 |
+| `/rewind` | 按轮次同时或分别回退文件与对话（快捷键 `Esc Esc`） |
+| `/kernel [prune\|adjudicate]` | 查看当前内核域状态、压缩日志或裁决未决操作 |
+| `/confine on\|off` | 开启或关闭工作区系统级写入限制 |
+| `/permission auto\|full\|strict` | 切换工具权限模式（`Shift+Tab` 循环切换） |
+| `/immunity [clear]` | 查看或清空沉淀的项目约束规则 |
+| `/compact` | 压缩会话上下文 |
+| `/theme` | 查看或切换界面配色 |
+| `/help` | 查看快捷键与命令手册 |
 
----
+## 隐私与安全
 
-## Security & Privacy
+- API 请求直接发往你配置的官方模型端点，不经过任何中转服务。
+- 不采集源码、提示词或遥测数据，会话与配置仅保存在本地 `~/.xiocode/`。
+- 破坏性 Shell 命令与高危文件覆写默认暂停等待确认，支持仅本次允许、本会话允许或带理由拒绝。
 
-1. **Local-First Architecture**: API requests are dispatched directly from your machine to official provider endpoints. There are no proprietary relays or intermediary gateways.
-2. **Zero Telemetry**: We do not collect or transmit source code, prompts, or interaction telemetry. All states remain strictly in `~/.xiocode/`.
-3. **Execution Guardrails**: Unsafe file modifications and destructive shell commands (e.g., recursive removals) are paused for explicit human-in-the-loop approval.
+## 开源协议
 
----
-
-## License
-
-Distributed under the [MIT License](./LICENSE). All code generated using XioCode belongs entirely to you.
+基于 [MIT License](./LICENSE) 开源。
