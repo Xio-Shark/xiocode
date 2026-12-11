@@ -16,13 +16,36 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: xiocode
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: xiocode
+
+      - name: Checkout sibling @xioflow/kernel
+        uses: actions/checkout@v7
+        with:
+          repository: Xio-Shark/xioflow
+          path: xioflow
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '10.32.1'
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: xiocode/package-lock.json
+
+      - name: Build @xioflow/kernel sibling checkout
+        working-directory: xioflow
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm build:native
 
       - name: Install dependencies
         run: npm ci
