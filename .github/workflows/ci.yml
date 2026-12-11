@@ -54,7 +54,9 @@ jobs:
         run: npm run check
 
       - name: Unit tests
-        run: npm test
+        run: |
+          npx vitest run src/cli/boot-state-machine.pty.test.ts
+          npm test -- --exclude '**/.claude/**' --exclude '**/boot-state-machine.pty.test.ts'
 
       - name: Build
         run: npm run build
