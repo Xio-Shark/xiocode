@@ -1,6 +1,7 @@
 import { MergeGate } from "../../extensions/xio-sandbox/src/index.ts";
 import { runAgentLoop } from "./agent-loop.ts";
 import { ContextCompactionController, SessionHistory, isContextCompactionError } from "./context-compaction.ts";
+import type { GoalDriver, SingleTurnRunResult } from "./goal/driver.ts";
 import { ExtensionHost } from "./extension-host.ts";
 import { createStdoutSessionUiSink } from "./session-ui.ts";
 import { sumTokenUsage } from "./usage.ts";
@@ -210,6 +211,10 @@ export function createPromptRunner(options: Readonly<{
   toolResultKeepRounds?: number;
   /** Spill directory resolver (run tool-results preferred). */
   getToolResultSpillDir?: () => Promise<string | undefined> | string | undefined;
+  /** Optional Persistent Mode multi-round goal driver. */
+  goalDriver?: GoalDriver;
+  /** Optional resolver for provider-native persistent reasoning settings. */
+  getPersistentReasoning?: import("./agent-loop-types.ts").AgentLoopOptions["getPersistentReasoning"];
 }>): PreparedSession["runPrompt"] {
   const sink = options.sink ?? createStdoutSessionUiSink();
   const history = options.history ?? new SessionHistory({
@@ -229,10 +234,10 @@ export function createPromptRunner(options: Readonly<{
     return options.providerApi;
   });
 
-  return async (prompt) => {
-    // Phase switch before first await (admission invariant).
-    options.harness?.begin("prompt");
-    try {
+  const executeSingleTurn = async (
+    prompt: string,
+    turnImages?: readonly import("./types.ts").ImageAttachment[],
+  ): Promise<SingleTurnRunResult> => {
       await options.beforePrompt?.();
       let compactionUsage: TokenUsage | undefined;
       if (options.contextCompaction?.needsAutomaticCompaction()) {
@@ -296,6 +301,7 @@ export function createPromptRunner(options: Readonly<{
             : (options.resetSignal?.() ?? options.getSignal?.());
           const model = getModel();
           const result = await runAgentLoop(nextPrompt, {
+            ...(hop === 0 && turnImages && turnImages.length > 0 ? { userImages: turnImages } : {}),
             host: options.host,
             client: getClient(),
             model: model.id,
@@ -306,6 +312,7 @@ export function createPromptRunner(options: Readonly<{
             doneContract: options.doneContract,
             resolveDoneContract: options.resolveDoneContract,
             doneContractEnv: options.doneContractEnv,
+            getPersistentReasoning: options.getPersistentReasoning,
             redactOutbound: options.redactOutbound,
             verifyRepairTurns: options.verify.repairTurns,
             parallelToolCalls: options.getParallelToolCalls?.() ?? options.parallelToolCalls,
@@ -390,6 +397,7 @@ export function createPromptRunner(options: Readonly<{
           toolErrors: totalToolErrors,
           usage: sumTokenUsage(usages),
           cancelled: lastCancelled,
+          doneContract: lastDoneContract,
         };
       } catch (error) {
         options.kernelTurn?.end({ status: "failed" });
@@ -417,6 +425,37 @@ export function createPromptRunner(options: Readonly<{
         }
         throw error;
       }
+  };
+
+  return async (prompt, runOptions) => {
+    // Phase switch before first await (admission invariant).
+    options.harness?.begin("prompt");
+    try {
+      if (options.goalDriver) {
+        const res = await options.goalDriver.run(
+          prompt,
+          (nextPrompt) => executeSingleTurn(nextPrompt, nextPrompt === prompt ? runOptions?.images : undefined),
+        );
+        return {
+          text: res.text,
+          success: res.success,
+          turns: res.turns,
+          toolCalls: res.toolCalls,
+          toolErrors: res.toolErrors,
+          usage: res.usage,
+          ...(res.cancelled !== undefined ? { cancelled: res.cancelled } : {}),
+        };
+      }
+      const single = await executeSingleTurn(prompt, runOptions?.images);
+      return {
+        text: single.text,
+        success: single.success,
+        turns: single.turns,
+        toolCalls: single.toolCalls,
+        toolErrors: single.toolErrors,
+        usage: single.usage,
+        ...(single.cancelled !== undefined ? { cancelled: single.cancelled } : {}),
+      };
     } finally {
       await options.harness?.end();
     }

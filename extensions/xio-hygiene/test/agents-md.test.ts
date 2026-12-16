@@ -220,6 +220,32 @@ describe("loadAgentsMd", () => {
     expect(bundle.text).not.toContain("SECRET");
     expect(warnings.some((w) => w.includes("SYMLINK_COMPONENT"))).toBe(true);
   });
+
+  it("loads hierarchical git-root-to-cwd AGENTS.md and lets AGENTS.override.md shadow AGENTS.md", async () => {
+    const root = await tempRoot("xio-agents-hierarchy-");
+    const home = path.join(root, "home");
+    const repo = path.join(root, "repo");
+    const sub = path.join(repo, "packages", "api");
+    await mkdir(path.join(repo, ".git"), { recursive: true });
+    await mkdir(sub, { recursive: true });
+
+    await writeFile(path.join(repo, "AGENTS.md"), "ROOT_BASE\n", "utf8");
+    await writeFile(path.join(repo, "AGENTS.override.md"), "ROOT_OVERRIDE\n", "utf8");
+    await writeFile(path.join(repo, "packages", "AGENTS.md"), "PKG_AGENTS\n", "utf8");
+    await writeFile(path.join(sub, "AGENTS.md"), "API_AGENTS\n", "utf8");
+
+    const bundle = await loadAgentsMd({
+      cwd: sub,
+      home,
+      config: config(),
+    });
+    expect(bundle.text).toContain("ROOT_OVERRIDE");
+    expect(bundle.text).not.toContain("ROOT_BASE");
+    expect(bundle.text).toContain("PKG_AGENTS");
+    expect(bundle.text).toContain("API_AGENTS");
+    expect(bundle.text.indexOf("ROOT_OVERRIDE")).toBeLessThan(bundle.text.indexOf("PKG_AGENTS"));
+    expect(bundle.text.indexOf("PKG_AGENTS")).toBeLessThan(bundle.text.indexOf("API_AGENTS"));
+  });
 });
 
 describe("registerXioHygiene", () => {

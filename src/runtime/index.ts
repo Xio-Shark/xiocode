@@ -109,6 +109,30 @@ export {
   loadPlanBoard,
   registerPlanCapability,
 } from "./plan/index.ts";
+export {
+  DEFAULT_GOAL_PERSISTENT_CONFIG,
+  GOAL_STATUSES,
+  GOAL_TERMINAL_STATUSES,
+  GOAL_TOOL_NAMES,
+  GoalDriver,
+  GoalStore,
+  goalBudgetSchema,
+  goalStateSchema,
+  goalStatusSchema,
+  isGoalTerminal,
+  registerGoalCapability,
+  type CreateGoalInput,
+  type GoalBudget,
+  type GoalCapabilityHandle,
+  type GoalDriverOptions,
+  type GoalDriverRunResult,
+  type GoalPersistentConfig,
+  type GoalRoundStopReason,
+  type GoalState,
+  type GoalStatus,
+  type GoalStoreOptions,
+  type SingleTurnRunResult,
+} from "./goal/index.ts";
 export { runDoneContract, formatDoneContractFeedback } from "./verify/done-contract.ts";
 export {
   BoundedOutputCollector,

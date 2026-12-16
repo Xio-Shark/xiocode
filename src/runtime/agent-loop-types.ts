@@ -2,6 +2,7 @@ import type { ExtensionHost } from "./extension-host.ts";
 import type {
   ChatMessage,
   ChatToolCall,
+  ImageAttachment,
   LlmClient,
   ProviderToolChoice,
   ProviderToolChoiceScope,
@@ -64,6 +65,8 @@ export type AgentLoopOptions = Readonly<{
   maxTokens?: number;
   toolChoice?: ProviderToolChoice;
   toolChoiceScope?: ProviderToolChoiceScope;
+  /** Optional resolver returning provider-native persistent reasoning settings per request. */
+  getPersistentReasoning?: () => import("./types.ts").ChatCompletionRequest["persistentReasoning"];
   onCheckpoint?: (checkpoint: AgentLoopCheckpoint) => Promise<void> | void;
   /**
    * Explicit 1-based turn index for trajectory. When omitted, derived as
@@ -88,6 +91,8 @@ export type AgentLoopOptions = Readonly<{
    * so same-path write/edit still serialize within the batch.
    */
   fileWriteQueue?: FileWriteQueue;
+  /** Optional image attachments paired with the initial userPrompt. */
+  userImages?: readonly ImageAttachment[];
   /**
    * Live config getters for per-provider-request TurnSnapshot.
    * When set (default path from session), each provider call freezes a snapshot

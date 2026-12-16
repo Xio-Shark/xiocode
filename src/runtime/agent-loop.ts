@@ -113,6 +113,7 @@ export async function runAgentLoop(userPrompt: string, options: AgentLoopOptions
 
   const messages = resumedMessages ?? buildMessages({
     userPrompt,
+    ...(options.userImages && options.userImages.length > 0 ? { userImages: options.userImages } : {}),
     systemPrompt,
     injectedContext,
     priorMessages: options.priorMessages,
@@ -273,11 +274,17 @@ function restoreProviderCheckpoint(options: AgentLoopOptions): ChatMessage[] {
 
 function buildMessages(input: Readonly<{
   userPrompt: string;
+  userImages?: readonly import("./types.ts").ImageAttachment[];
   systemPrompt: string;
   injectedContext: string;
   priorMessages?: readonly ChatMessage[];
   maxSessionMessages: number;
 }>): ChatMessage[] {
+  const userMessage: ChatMessage = {
+    role: "user",
+    content: input.userPrompt,
+    ...(input.userImages && input.userImages.length > 0 ? { images: [...input.userImages] } : {}),
+  };
   const prior = input.priorMessages ?? [];
   let messages: ChatMessage[];
   if (prior.length === 0) {
@@ -286,7 +293,7 @@ function buildMessages(input: Readonly<{
       ...(input.injectedContext.length > 0
         ? [{ role: "system" as const, content: input.injectedContext }]
         : []),
-      { role: "user", content: input.userPrompt },
+      userMessage,
     ];
   } else {
     messages = [...prior];
@@ -297,7 +304,7 @@ function buildMessages(input: Readonly<{
     if (input.injectedContext.length > 0) {
       messages.push({ role: "system", content: input.injectedContext });
     }
-    messages.push({ role: "user", content: input.userPrompt });
+    messages.push(userMessage);
   }
   assertMessageBudget(messages, input.maxSessionMessages);
   return messages;
@@ -631,12 +638,14 @@ async function requestCompletion(
     const outboundMessages = options.redactOutbound
       ? options.redactOutbound(requestMessages)
       : requestMessages;
+    const persistentReasoning = options.getPersistentReasoning?.();
     const completionRequest = {
       model: requestedModel,
       messages: outboundMessages,
       tools: requestTools,
       parallelToolCalls,
       thinkingLevel: options.host.getThinkingLevel(),
+      ...(persistentReasoning !== undefined ? { persistentReasoning } : {}),
       maxTokens: requestMaxTokens,
       toolChoice: requestToolChoice,
       toolChoiceScope: requestToolChoiceScope,

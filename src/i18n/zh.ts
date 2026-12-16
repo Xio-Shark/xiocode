@@ -83,6 +83,8 @@ export const zh = {
   "slash.thinking": "设置本会话的思考强度",
   "slash.effort": "/thinking 的别名",
   "slash.plan": "查看工作区计划板（.claude/plan）并刷新待办",
+  "slash.goal": "管理持续模式目标：status | start <描述> | resume [轮数] | pause | cancel | clear",
+  "slash.persistent": "开关或查看持续模式（/persistent [on|off|status]）",
   "slash.aliases": "（别名 {aliases}）",
   "menu.noCommands": "没有匹配的命令",
   "menu.noFiles": "没有匹配的文件",

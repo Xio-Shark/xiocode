@@ -4,6 +4,7 @@ import path from "node:path";
 import { parse } from "smol-toml";
 
 import { assertMaxSessionMessages } from "../runtime/context-compaction.ts";
+import { DEFAULT_GOAL_PERSISTENT_CONFIG, type GoalPersistentConfig } from "../runtime/goal/types.ts";
 import { isWireApi, WIRE_APIS, type WireApi } from "../runtime/providers/wire-api.ts";
 import { parseThinkingLevel } from "../runtime/thinking.ts";
 import { DEFAULT_WORKTREE_CONFIG } from "../../extensions/xio-sandbox/src/worktree-sandbox.ts";
@@ -65,6 +66,9 @@ export type XioProviderConfig = Readonly<{
   modelApis?: Readonly<Record<string, WireApi>>;
   thinkingLevelMap?: Readonly<Partial<Record<XioThinkingLevel, string>>>;
   compat?: Readonly<Record<string, unknown>>;
+  /** Enable native Responses API background/clock persistent reasoning when supported. */
+  persistentReasoning?: boolean;
+  persistentDeadline?: string;
 }>;
 
 export type XioExtensionConfig = Readonly<{
@@ -337,6 +341,7 @@ export type XioConfig = Readonly<{
   improve: XioImproveConfig;
   regress: XioRegressConfig;
   explore: XioExploreConfig;
+  persistent?: XioPersistentConfig;
   ui?: XioUiConfig;
 }>;
 
@@ -346,6 +351,8 @@ export type XioUiConfig = Readonly<{
   language?: string;
   autoThemeSwitching?: boolean;
 }>;
+
+export type XioPersistentConfig = GoalPersistentConfig;
 
 export type XioRuntimeConfig = Readonly<{
   providers: Readonly<Record<string, XioProviderConfig>>;
@@ -375,6 +382,7 @@ export type XioRuntimeConfig = Readonly<{
   explore: XioExploreConfig;
   retrospective: XioRetrospectiveConfig;
   regress: XioRegressConfig;
+  persistent?: XioPersistentConfig;
   ui?: XioUiConfig;
 }>;
 
@@ -508,6 +516,7 @@ export function parseXioConfig(content: string, options: ParseConfigOptions = {}
   const regress = parseRegress(getTable(data, "regress"));
   const explore = parseExplore(getTable(data, "explore"));
   const retrospective = parseRetrospective(getTable(data, "retrospective"));
+  const persistent = parsePersistent(getTable(data, "persistent"));
   const ui = parseUi(getTable(data, "ui"));
   const xio: XioConfig = {
     general,
@@ -531,6 +540,7 @@ export function parseXioConfig(content: string, options: ParseConfigOptions = {}
     improve,
     regress,
     explore,
+    persistent,
     ...(ui !== undefined ? { ui } : {}),
   };
   return {
@@ -561,6 +571,7 @@ export function toRuntimeConfig(config: XioConfig): XioRuntimeConfig {
     explore: config.explore,
     retrospective: config.retrospective,
     regress: config.regress,
+    ...(config.persistent !== undefined ? { persistent: config.persistent } : {}),
     ...(config.ui !== undefined ? { ui: config.ui } : {}),
   };
 }
@@ -647,6 +658,8 @@ function parseProviders(table: Record<string, unknown> | undefined): Readonly<Re
       modelApis: getModelApis(provider.model_apis, `providers.${name}.model_apis`),
       thinkingLevelMap: getThinkingLevelMap(provider.thinking_level_map, `providers.${name}.thinking_level_map`),
       compat: getRecord(provider.compat, `providers.${name}.compat`),
+      persistentReasoning: getOptionalBoolean(provider, "persistent_reasoning"),
+      persistentDeadline: getOptionalString(provider, "persistent_deadline"),
     };
   }
   return providers;
@@ -951,6 +964,46 @@ function parseExplore(table: Record<string, unknown> | undefined): XioExploreCon
     maxCostUsd,
     maxStartsPerMinute,
     ...(partitionHint ? { partitionHint } : {}),
+  };
+}
+
+function parsePersistent(table: Record<string, unknown> | undefined): XioPersistentConfig {
+  const defaultMaxRounds = getOptionalNumber(table, "default_max_rounds")
+    ?? DEFAULT_GOAL_PERSISTENT_CONFIG.defaultMaxRounds;
+  if (!Number.isInteger(defaultMaxRounds) || defaultMaxRounds < 1) {
+    throw new Error("persistent.default_max_rounds must be an integer >= 1");
+  }
+  const defaultDeadlineMinutes = getOptionalNumber(table, "default_deadline_minutes")
+    ?? DEFAULT_GOAL_PERSISTENT_CONFIG.defaultDeadlineMinutes;
+  if (!Number.isFinite(defaultDeadlineMinutes) || defaultDeadlineMinutes < 1) {
+    throw new Error("persistent.default_deadline_minutes must be a number >= 1");
+  }
+  const defaultMaxCostUsd = getOptionalNumber(table, "default_max_cost_usd");
+  if (defaultMaxCostUsd !== undefined && (!Number.isFinite(defaultMaxCostUsd) || defaultMaxCostUsd <= 0)) {
+    throw new Error("persistent.default_max_cost_usd must be a number > 0");
+  }
+  const blockedAfterConsecutiveRounds = getOptionalNumber(table, "blocked_after_consecutive_rounds")
+    ?? DEFAULT_GOAL_PERSISTENT_CONFIG.blockedAfterConsecutiveRounds;
+  if (!Number.isInteger(blockedAfterConsecutiveRounds) || blockedAfterConsecutiveRounds < 1) {
+    throw new Error("persistent.blocked_after_consecutive_rounds must be an integer >= 1");
+  }
+  const noProgressAfterConsecutiveRounds = getOptionalNumber(table, "no_progress_after_consecutive_rounds")
+    ?? DEFAULT_GOAL_PERSISTENT_CONFIG.noProgressAfterConsecutiveRounds;
+  if (!Number.isInteger(noProgressAfterConsecutiveRounds) || noProgressAfterConsecutiveRounds < 1) {
+    throw new Error("persistent.no_progress_after_consecutive_rounds must be an integer >= 1");
+  }
+  return {
+    enabled: getOptionalBoolean(table, "enabled") ?? DEFAULT_GOAL_PERSISTENT_CONFIG.enabled,
+    defaultMaxRounds,
+    defaultDeadlineMinutes,
+    ...(defaultMaxCostUsd !== undefined ? { defaultMaxCostUsd } : {}),
+    blockedAfterConsecutiveRounds,
+    noProgressAfterConsecutiveRounds,
+    preventIdleSleep: getOptionalBoolean(table, "prevent_idle_sleep") ?? DEFAULT_GOAL_PERSISTENT_CONFIG.preventIdleSleep,
+    autoCompactBetweenRounds:
+      getOptionalBoolean(table, "auto_compact_between_rounds")
+      ?? DEFAULT_GOAL_PERSISTENT_CONFIG.autoCompactBetweenRounds,
+    nativeReasoning: getOptionalBoolean(table, "native_reasoning") ?? DEFAULT_GOAL_PERSISTENT_CONFIG.nativeReasoning,
   };
 }
 

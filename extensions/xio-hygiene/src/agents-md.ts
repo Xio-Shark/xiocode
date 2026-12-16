@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -70,39 +71,44 @@ export async function loadAgentsMd(options: LoadAgentsMdOptions): Promise<SpecBu
   let remaining = Math.max(0, config.maxBytes);
   const includeProject = options.includeProject !== false;
 
-  const policy = await createAgentsPathPolicy(cwd, home, includeProject);
+  const projectRoot = includeProject ? (findGitRoot(cwd) ?? cwd) : cwd;
+  const policy = await createAgentsPathPolicy(projectRoot, cwd, home, includeProject);
   if (!policy) {
     return { text: "", sources: [], warnings: [] };
   }
-  const candidates = listCandidates(cwd, home, config.readClaudeDirs, includeProject);
+  const candidateGroups = listCandidateGroups(projectRoot, cwd, home, config.readClaudeDirs, includeProject);
 
-  for (const filePath of candidates) {
+  for (const group of candidateGroups) {
     if (remaining <= 0) {
-      warnings.push(`agents_md: max_bytes=${config.maxBytes} reached; skipping ${filePath}`);
+      warnings.push(`agents_md: max_bytes=${config.maxBytes} reached; skipping ${group[0]}`);
       warn(warnings[warnings.length - 1]!);
       break;
     }
 
-    const loaded = await loadFileWithImports({
-      filePath,
-      depth: 0,
-      maxDepth: config.maxImportDepth,
-      remaining,
-      policy,
-      home,
-      visited: new Set(),
-      warn: (message) => {
-        warnings.push(message);
-        warn(message);
-      },
-    });
-    if (!loaded) {
-      continue;
-    }
+    for (const filePath of group) {
+      const loaded = await loadFileWithImports({
+        filePath,
+        depth: 0,
+        maxDepth: config.maxImportDepth,
+        remaining,
+        policy,
+        home,
+        visited: new Set(),
+        warn: (message) => {
+          warnings.push(message);
+          warn(message);
+        },
+      });
+      if (!loaded) {
+        continue;
+      }
 
-    remaining -= loaded.bytes;
-    sources.push(...loaded.sources);
-    sections.push(loaded.text);
+      remaining -= loaded.bytes;
+      sources.push(...loaded.sources);
+      sections.push(loaded.text);
+      // Inside a candidate pair (e.g. [AGENTS.override.md, AGENTS.md]), override shadows AGENTS.md.
+      break;
+    }
   }
 
   return {
@@ -112,7 +118,36 @@ export async function loadAgentsMd(options: LoadAgentsMdOptions): Promise<SpecBu
   };
 }
 
+function findGitRoot(startDir: string): string | undefined {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    if (existsSync(path.join(dir, ".git"))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
+function directoryChain(rootDir: string, leafDir: string): string[] {
+  const rel = path.relative(rootDir, leafDir);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return [rootDir];
+  }
+  const chain = [rootDir];
+  let current = rootDir;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    chain.push(current);
+  }
+  return chain;
+}
+
 async function createAgentsPathPolicy(
+  projectRoot: string,
   cwd: string,
   home: string,
   includeProject: boolean,
@@ -120,7 +155,7 @@ async function createAgentsPathPolicy(
   const userClaude = path.resolve(home, ".claude");
   if (includeProject) {
     return WorkspacePathPolicy.create({
-      workspaceRoot: cwd,
+      workspaceRoot: projectRoot,
       cwd,
       additionalRoots: [{ id: "user-claude", path: userClaude, optional: true }],
     });
@@ -136,24 +171,27 @@ async function createAgentsPathPolicy(
   }
 }
 
-function listCandidates(
+function listCandidateGroups(
+  projectRoot: string,
   cwd: string,
   home: string,
   readClaudeDirs: boolean,
   includeProject: boolean,
-): string[] {
-  const paths: string[] = [];
+): string[][] {
+  const groups: string[][] = [];
   if (readClaudeDirs) {
-    paths.push(path.join(home, ".claude", "CLAUDE.md"));
+    groups.push([path.join(home, ".claude", "CLAUDE.md")]);
     if (includeProject) {
-      paths.push(path.join(cwd, ".claude", "CLAUDE.md"));
+      groups.push([path.join(projectRoot, ".claude", "CLAUDE.md")]);
     }
   }
   if (includeProject) {
-    paths.push(path.join(cwd, "CLAUDE.md"));
-    paths.push(path.join(cwd, "AGENTS.md"));
+    groups.push([path.join(projectRoot, "CLAUDE.md")]);
+    for (const dir of directoryChain(projectRoot, cwd)) {
+      groups.push([path.join(dir, "AGENTS.override.md"), path.join(dir, "AGENTS.md")]);
+    }
   }
-  return paths;
+  return groups;
 }
 
 type LoadFileResult = Readonly<{

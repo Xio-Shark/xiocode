@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { toolNeedsHighRiskGate, toolRisk } from "./tool-risk.ts";
 import {
   classifyCommandExecution,
+  classifyConfinedCommandExecution,
   commandFromToolArgs,
 } from "./command-risk.ts";
 import {
@@ -84,6 +85,12 @@ export type ToolPermissionGateOptions = Readonly<{
    * Approvals are never cached across calls or promoted by full mode.
    */
   pathPolicy?: WorkspacePathPolicy;
+  /**
+   * Only when true (meaning kernel OS write confinement is genuinely active AND
+   * user opted into `--full-auto` / workspace-write auto-exec), allow safe
+   * workspace dev/test commands inside OS confinement without stalling `-p`.
+   */
+  canAutoAllowConfined?: () => boolean;
 }>;
 
 export type ToolPermissionGate = Readonly<{
@@ -213,6 +220,7 @@ export function registerToolPermissionGate(options: ToolPermissionGateOptions): 
       interactive: options.interactive,
       sink: options.sink,
       note,
+      canAutoAllowConfined: options.canAutoAllowConfined,
     });
     if (commandBlock) return commandBlock;
   });
@@ -321,6 +329,7 @@ async function enforceCommandExecution(input: Readonly<{
   interactive: InteractiveIO;
   sink: SessionUiSink;
   note: DecisionRecorder;
+  canAutoAllowConfined?: () => boolean;
 }>): Promise<{ block: true; reason: string } | undefined> {
   if (input.name !== "bash") return undefined;
   const command = commandFromToolArgs(input.args);
@@ -338,8 +347,22 @@ async function enforceCommandExecution(input: Readonly<{
 
   // `~` is an expansion, not a literal: expand it with the real home so allowlist
   // matching sees the path the shell would run (`ls ~/x` was rejected as complex-shell).
-  const decision = classifyCommandExecution(command, homedir());
+  const baseDecision = classifyCommandExecution(command, homedir());
+  if (baseDecision.kind === "safe") {
+    return undefined;
+  }
+  const decision = input.canAutoAllowConfined?.()
+    ? classifyConfinedCommandExecution(command, homedir())
+    : baseDecision;
   if (decision.kind === "safe") {
+    input.note({
+      gate: "command",
+      decision: "allow",
+      by: "policy",
+      scope: "call",
+      detail: decision.allowRule,
+      subjectFingerprint: fingerprint(command),
+    });
     return undefined;
   }
 

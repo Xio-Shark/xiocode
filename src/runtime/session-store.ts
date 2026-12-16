@@ -15,6 +15,7 @@ import {
 import { checkpointSchema } from "./session-wal.ts";
 import type { WalCompactionFact } from "./session-wal.ts";
 import type { SessionCompactionFact } from "./context-compaction.ts";
+import { goalStateSchema, type GoalState } from "./goal/types.ts";
 import type { ChatMessage, ModelInfo } from "./types.ts";
 import { appendPrivateFile, ensurePrivateDir, writePrivateFile } from "./private-fs.ts";
 
@@ -33,9 +34,17 @@ const toolCallSchema = z.object({
   arguments: z.record(z.string(), z.unknown()),
 });
 
+const imageAttachmentSchema = z.object({
+  mimeType: z.string(),
+  data: z.string(),
+  label: z.string().optional(),
+  bytes: z.number().int().nonnegative().optional(),
+});
+
 const messageSchema = z.object({
   role: z.enum(["system", "user", "assistant", "tool"]),
   content: z.string(),
+  images: z.array(imageAttachmentSchema).optional(),
   toolCalls: z.array(toolCallSchema).optional(),
   toolCallId: z.string().optional(),
   name: z.string().optional(),
@@ -110,6 +119,7 @@ const stateV2Schema = metadataV2Schema.extend({
    * messages. Absent on files written before this watermark existed (0).
    */
   journal_applied_seq: z.number().int().nonnegative().optional(),
+  goal: goalStateSchema.optional(),
 });
 
 export type SessionWorkspace = z.infer<typeof workspaceSchema>;
@@ -129,6 +139,7 @@ export type StoredSession = Readonly<{
   compactionLog?: readonly WalCompactionFact[];
   /** Journal watermark from state.json; see `journal_applied_seq`. */
   journalAppliedSeq?: number;
+  goal?: GoalState;
 }>;
 
 export type SaveSessionInput = Readonly<{
@@ -141,6 +152,7 @@ export type SaveSessionInput = Readonly<{
   createdAt?: string;
   workspace?: SessionWorkspace;
   execution?: SessionExecution;
+  goal?: GoalState | null;
   /**
    * When set, append a durable `compaction` journal record before updating the
    * projection snapshot. Required for audit/resume of context compaction.
@@ -161,6 +173,7 @@ export function decodeSessionState(value: unknown): StoredSession {
     messages,
     compaction_log: compactionLog,
     journal_applied_seq: journalAppliedSeq,
+    goal,
     ...metadata
   } = state;
   return {
@@ -170,6 +183,7 @@ export function decodeSessionState(value: unknown): StoredSession {
     execution: state.execution,
     ...(compactionLog && compactionLog.length > 0 ? { compactionLog } : {}),
     ...(journalAppliedSeq !== undefined ? { journalAppliedSeq } : {}),
+    ...(goal ? { goal } : {}),
   };
 }
 
@@ -435,6 +449,7 @@ export class SessionStore {
     const compactionLog = input.compaction
       ? [...priorLog, toWalCompactionFact(input.compaction, now)].slice(-32)
       : [...priorLog];
+    const goal = input.goal === null ? undefined : (input.goal ?? existing?.goal);
 
     const state = stateV2Schema.parse({
       schema_version: "xio-session.v2",
@@ -451,6 +466,7 @@ export class SessionStore {
       messages: input.messages,
       ...(compactionLog.length > 0 ? { compaction_log: compactionLog } : {}),
       ...(appliedSeq > 0 ? { journal_applied_seq: appliedSeq } : {}),
+      ...(goal ? { goal } : {}),
     });
     await writeJsonAtomicDurable(path.join(directory, STATE_FILE), state);
     await truncateJournal(directory);
@@ -498,6 +514,14 @@ export class SessionStore {
       || input.model.id !== existing.metadata.model.id;
     const workspaceChanged = input.workspace !== undefined
       && !workspaceEqual(input.workspace, existing.workspace);
+    const goalChanged = input.goal !== undefined
+      && (input.goal === null
+        ? existing.goal !== undefined
+        : JSON.stringify(input.goal) !== JSON.stringify(existing.goal));
+
+    if (goalChanged) {
+      return this.#saveSnapshot(input);
+    }
 
     if (
       appendMessages.length === 0
@@ -546,6 +570,7 @@ export class SessionStore {
       ...(existing.journalAppliedSeq !== undefined
         ? { journalAppliedSeq: existing.journalAppliedSeq }
         : {}),
+      ...(existing.goal ? { goal: existing.goal } : {}),
     };
     this.#remember(input.id, stored, nextSeq);
     return stored;
@@ -612,6 +637,7 @@ export class SessionStore {
         ...(base.journalAppliedSeq !== undefined
           ? { journalAppliedSeq: base.journalAppliedSeq }
           : {}),
+        ...(base.goal ? { goal: base.goal } : {}),
       };
       this.#remember(id, stored, nextSeq);
       return stored;

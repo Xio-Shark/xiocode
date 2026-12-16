@@ -85,6 +85,8 @@ export const en: Messages = {
   "slash.thinking": "Set thinking / reasoning effort for this session.",
   "slash.effort": "Alias for /thinking.",
   "slash.plan": "Show workspace plan board (.claude/plan) and refresh the todo widget.",
+  "slash.goal": "Manage Persistent Mode goal: status | start <text> | resume [rounds] | pause | cancel | clear.",
+  "slash.persistent": "Toggle or inspect Persistent Mode (/persistent [on|off|status]).",
   "slash.aliases": "(alias {aliases})",
   "menu.noCommands": "No matching commands",
   "menu.noFiles": "No matching files",

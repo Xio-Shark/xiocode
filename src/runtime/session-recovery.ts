@@ -1,4 +1,5 @@
 import type { WorktreeSession } from "../../extensions/xio-sandbox/src/worktree-sandbox.ts";
+import type { GoalState } from "./goal/types.ts";
 import type { SessionExecution, SessionWorkspace, StoredSession } from "./session-store.ts";
 import type { ChatMessage } from "./types.ts";
 
@@ -10,9 +11,26 @@ export type RecoveredSession = Readonly<{
   messages: readonly ChatMessage[];
   workspace?: SessionWorkspace;
   execution?: SessionExecution;
+  goal?: GoalState;
   interruptedTools: number;
   filesRecoverable: boolean;
 }>;
+
+function disarmGoal(goal: GoalState | undefined): GoalState | undefined {
+  if (!goal) return undefined;
+  if (!goal.armed && goal.status !== "resting") return goal;
+  return {
+    ...goal,
+    armed: false,
+    ...(goal.status === "resting"
+      ? {
+          status: "paused" as const,
+          restingUntil: undefined,
+          restingReason: undefined,
+        }
+      : {}),
+  };
+}
 
 export function recoverStoredSession(stored: StoredSession | undefined, now = new Date()): RecoveredSession | undefined {
   if (!stored) return undefined;
@@ -40,7 +58,14 @@ export function recoverStoredSession(stored: StoredSession | undefined, now = ne
           content: "Recovered chat only; the previous worktree was already finalized, so a new isolated worktree was created.",
         }]
       : stored.messages;
-    return { messages, workspace, execution, interruptedTools: 0, filesRecoverable };
+    return {
+      messages,
+      workspace,
+      execution,
+      ...(stored.goal ? { goal: disarmGoal(stored.goal) } : {}),
+      interruptedTools: 0,
+      filesRecoverable,
+    };
   }
 
   const pendingIds = new Set(execution.pending_tools?.map((tool) => tool.id) ?? []);
@@ -78,6 +103,7 @@ export function recoverStoredSession(stored: StoredSession | undefined, now = ne
       ...(execution.checkpoint ? { checkpoint: execution.checkpoint } : {}),
       interrupted_at: now.toISOString(),
     },
+    ...(stored.goal ? { goal: disarmGoal(stored.goal) } : {}),
     interruptedTools: pending.length,
     filesRecoverable,
   };

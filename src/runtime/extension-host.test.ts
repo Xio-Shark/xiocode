@@ -28,9 +28,9 @@ describe("ExtensionHost", () => {
 });
 
 describe("createBuiltinTools", () => {
-  it("exposes the seven core tools", () => {
+  it("exposes the core tools including view_image and apply_patch", () => {
     const names = createBuiltinTools().map((tool) => tool.name);
-    expect(names).toEqual(["read", "write", "edit", "bash", "jobs", "grep", "glob"]);
+    expect(names).toEqual(["read", "view_image", "write", "edit", "apply_patch", "bash", "jobs", "grep", "glob"]);
   });
 });
 

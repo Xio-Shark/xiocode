@@ -174,6 +174,10 @@ export class ExtensionHost implements XioExtensionAPI {
     this.#systemPrompt = prompt;
   }
 
+  getSystemPrompt(): string {
+    return this.#getSystemPrompt?.() ?? this.#systemPrompt;
+  }
+
   createContext(): CommandHandlerContext {
     return {
       ui: this.#ui,

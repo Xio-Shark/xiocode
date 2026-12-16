@@ -13,6 +13,9 @@ export function estimateMessageTokens(message: ChatMessage): number {
   let total = estimateTextTokens(message.content);
   if (message.name) total += estimateTextTokens(message.name);
   if (message.toolCallId) total += estimateTextTokens(message.toolCallId);
+  if (message.images && message.images.length > 0) {
+    total += message.images.length * 256;
+  }
   if (message.toolCalls) {
     for (const call of message.toolCalls) {
       total += estimateTextTokens(call.name);

@@ -114,6 +114,8 @@ export type KernelOperationFact = Readonly<{
   result?: Operation["result"];
 }>;
 
+export const GOAL_FACT_TYPE = "XIOCODE_GOAL" as const;
+
 export type KernelSessionPruneOptions = Readonly<{
   maxAgeMs?: number;
   /** Also run crash-consistent SQLite journal & historical operation compaction + WAL checkpoint (default true). */
@@ -516,12 +518,26 @@ export class KernelSession {
     for (const job of this.jobs.list()) {
       protectedArtifactPaths.add(realpathOr(path.resolve(job.logPath)));
     }
+    const preserveLatestEventTypes = new Set(options?.preserveLatestEventTypes ?? []);
+    preserveLatestEventTypes.add(GOAL_FACT_TYPE);
     this.#opsSinceLastCompaction = 0;
     return this.#domain.compactJournal({
       ...options,
       protectedOpIds,
       protectedArtifactPaths,
+      preserveLatestEventTypes,
     });
+  }
+
+  /**
+   * Acquires a reference-counted OS idle-sleep prevention guard backed by the
+   * active kernel domain. Unclosed guards automatically release when the session closes.
+   */
+  acquireIdleSleepGuard(reason?: string): () => void {
+    if (this.#closed || this.#domain.isClosed()) {
+      return () => {};
+    }
+    return this.#domain.acquireIdleSleepGuard(reason);
   }
 
   /**
@@ -955,6 +971,7 @@ export function pruneDomainStorage(input: Readonly<{
       ...(input.vacuum !== undefined ? { vacuum: input.vacuum } : {}),
       ...(input.protectedOpIds ? { protectedOpIds: input.protectedOpIds } : {}),
       ...(protectedArtifactPaths ? { protectedArtifactPaths } : {}),
+      preserveLatestEventTypes: [GOAL_FACT_TYPE],
       pruneEvictedArtifacts: true,
     });
     const dbBefore = journalCompaction.dbSizeBeforeBytes + journalCompaction.walSizeBeforeBytes;

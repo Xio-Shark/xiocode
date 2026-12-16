@@ -3,15 +3,21 @@ export type ToolRiskClass = "read" | "search" | "write" | "exec" | "network" | "
 
 const BUILTIN_RISK: Readonly<Record<string, ToolRiskClass>> = {
   read: "read",
+  view_image: "read",
   grep: "search",
   glob: "search",
   skill: "read",
   /** Read-only multi-subagent research (explore model). */
   explore: "search",
+  spawn_agent: "read",
+  send_input: "read",
+  wait_agent: "read",
+  close_agent: "read",
   /** Workspace plan board (PRD/implement/tasks.json). */
   plan: "write",
   write: "write",
   edit: "write",
+  apply_patch: "write",
   /** Worker agents edit forks; changes reach the workspace through kernel transactions. */
   parallel_edit: "write",
   bash: "exec",

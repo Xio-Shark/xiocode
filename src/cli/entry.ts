@@ -98,13 +98,30 @@ async function main(): Promise<void> {
 
   try {
     const { parseXioArgs, CliUsageError } = await import("./cli-args.ts");
-    const xioArgs = parseXioArgs(rawArgs);
+    let xioArgs = parseXioArgs(rawArgs);
     if (handleXioFlag(xioArgs.passthrough, writeStdout)) {
       return;
     }
 
+    if (
+      xioArgs.promptFromStdin
+      || (xioArgs.subcommand === "exec" && xioArgs.promptOnce === undefined && !process.stdin.isTTY)
+    ) {
+      const { readPipedStdin } = await import("./codex-commands.ts");
+      const stdinText = (await readPipedStdin()).trim();
+      if (!stdinText) {
+        throw new CliUsageError("Expected prompt input on stdin, but stdin was empty.", 2);
+      }
+      xioArgs = { ...xioArgs, promptOnce: stdinText, promptFromStdin: false };
+    }
+    if (xioArgs.subcommand === "exec" && xioArgs.promptOnce === undefined) {
+      throw new CliUsageError("xio exec requires a prompt argument or piped stdin (use '-' to read stdin).", 2);
+    }
+
     const isInteractive =
       xioArgs.promptOnce === undefined &&
+      xioArgs.subcommand !== "exec" &&
+      xioArgs.subcommand !== "review" &&
       xioArgs.resume?.action !== "list" &&
       xioArgs.resume?.action !== "delete";
 

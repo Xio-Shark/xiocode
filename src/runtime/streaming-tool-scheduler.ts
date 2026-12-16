@@ -3,7 +3,7 @@ import { FileWriteQueue } from "./file-write-queue.ts";
 import { SerialQueue } from "./serial-queue.ts";
 
 /** Tools that mutate workspace files and must not race each other by realpath. */
-export const WRITE_SERIAL_TOOLS = new Set(["write", "edit", "plan"]);
+export const WRITE_SERIAL_TOOLS = new Set(["write", "edit", "apply_patch", "plan"]);
 
 export function isWriteSerialTool(name: string): boolean {
   return WRITE_SERIAL_TOOLS.has(name);
@@ -43,6 +43,7 @@ export function isBrowserMcpTool(name: string): boolean {
 export function toolSerialQueueKey(call: ChatToolCall): string | undefined {
   if (isBrowserMcpTool(call.name)) return BROWSER_SERIAL_QUEUE_KEY;
   if (!isWriteSerialTool(call.name)) return undefined;
+  if (call.name === "apply_patch") return "__apply_patch__";
   const filePath = typeof call.arguments.path === "string" ? String(call.arguments.path) : "";
   return filePath.length > 0 ? filePath : `__anon_write_${call.id}`;
 }

@@ -14,6 +14,8 @@ import { WorkspacePathPolicy, type CheckedWorkspacePath } from "../workspace-pat
 import { GrepSeenState, annotateGrepOutput } from "./grep-outline.ts";
 import { Type } from "../schema.ts";
 import { hashContent } from "../verify/write-back.ts";
+import { createApplyPatchTool } from "./apply-patch.ts";
+import { createViewImageTool, isSupportedImagePath, readWorkspaceImageResult } from "./image-input.ts";
 import { formatBlastRadiusAlert, probeBlastRadius } from "./blast-radius.ts";
 import { withFixHint } from "./error-guidance.ts";
 import {
@@ -122,8 +124,21 @@ export function createBuiltinTools(options: BuiltinToolsOptions = {}): readonly 
   const childEnv = options.childEnv ?? buildChildEnv(process.env);
   return [
     createReadTool(cwd, pathPolicy, readSet, fileShift, contextId),
+    createViewImageTool(cwd, pathPolicy, readSet, fileShift, contextId),
     createWriteTool(cwd, pathPolicy, writeBackVerify, writeQueue, readSet, requireReadBeforeEdit, fileShift, contextId, onFileShift),
     createEditTool(cwd, pathPolicy, writeBackVerify, writeQueue, readSet, requireReadBeforeEdit, fileShift, contextId, onFileShift, searchOverride),
+    createApplyPatchTool({
+      cwd,
+      pathPolicy,
+      writeBackVerify,
+      writeQueue,
+      readSet,
+      requireReadBeforeEdit,
+      ...(fileShift ? { fileShift } : {}),
+      contextId,
+      ...(onFileShift ? { onFileShift } : {}),
+      ...(searchOverride !== undefined ? { searchEngine: searchOverride } : {}),
+    }),
     createBashTool(cwd, childEnv, pathPolicy, readSet),
     createJobsTool(cwd),
     createGrepTool(cwd, pathPolicy, searchOverride, grepOutline ? grepSeen : undefined),
@@ -150,6 +165,17 @@ function createReadTool(
       const requestedPath = String(params.path);
       const filePath = resolvePath(cwd, requestedPath);
       try {
+        if (params.offset === undefined && params.limit === undefined && isSupportedImagePath(requestedPath)) {
+          return await readWorkspaceImageResult({
+            cwd,
+            pathPolicy,
+            readSet,
+            fileShift,
+            contextId,
+            requestedPath,
+            toolCallId: id,
+          });
+        }
         const policy = await pathPolicy;
         const content = (await policy.readFile(requestedPath, id)).toString("utf8");
         const lines = content.split("\n");
@@ -290,6 +316,17 @@ function createEditTool(
       const requestedPath = String(params.path);
       const filePath = resolvePath(cwd, requestedPath);
       try {
+        if (params.offset === undefined && params.limit === undefined && isSupportedImagePath(requestedPath)) {
+          return await readWorkspaceImageResult({
+            cwd,
+            pathPolicy,
+            readSet,
+            fileShift,
+            contextId,
+            requestedPath,
+            toolCallId: id,
+          });
+        }
         const policy = await pathPolicy;
         await policy.resolve("edit-file", requestedPath, id);
         if (requireReadBeforeEdit && !(await readSet.has(filePath))) {

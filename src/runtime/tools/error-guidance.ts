@@ -19,6 +19,19 @@ export function fixHintFor(tool: string, message: string): string | undefined {
   const m = message.toLowerCase();
   const name = tool.toLowerCase();
 
+  if (name === "apply_patch" || m.includes("apply_patch")) {
+    if (m.includes("changed on disk since last read")) {
+      return "Re-read the affected file(s) and regenerate the patch hunks against the current disk revision.";
+    }
+    if (m.includes("not read")) {
+      return "Call read on each existing file before updating or deleting it with apply_patch.";
+    }
+    if (m.includes("context header") || m.includes("did not match")) {
+      return "Re-read the target lines and fix the '@@' anchor and context (' ') / '-' lines in the patch.";
+    }
+    return "Verify '*** Begin Patch' / '*** End Patch' markers, target file paths, and read-before-edit state, then retry.";
+  }
+
   if (name === "edit" || m.includes("edit failed")) {
     if (m.includes("changed on disk since last read")) {
       return "Re-read the file (or inspect the diff above) so your edit targets the current disk revision, then retry.";

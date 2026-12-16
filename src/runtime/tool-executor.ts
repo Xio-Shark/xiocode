@@ -63,11 +63,13 @@ export function blockedToolCallResult(reason: string): ToolExecuteResult {
 }
 
 export function appendToolResult(messages: ChatMessage[], call: ChatToolCall, result: ToolExecuteResult): void {
+  const images = result.images ? [...result.images] : [];
   messages.push({
     role: "tool",
     toolCallId: call.id,
     name: call.name,
     content: result.content.map((part) => part.text).join("\n"),
+    ...(images.length > 0 ? { images } : {}),
   });
 }
 
@@ -265,6 +267,7 @@ export async function emitToolResult(
       }
       return {
         content: nextContent,
+        ...(result.images ? { images: result.images } : {}),
         isError: record.isError === true ? true : result.isError,
         details: result.details,
       };

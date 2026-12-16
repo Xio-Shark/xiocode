@@ -14,6 +14,13 @@ export type JsonSchema = Readonly<{
   [key: string]: unknown;
 }>;
 
+export type ImageAttachment = Readonly<{
+  mimeType: string;
+  data: string;
+  label?: string;
+  bytes?: number;
+}>;
+
 export type ToolContentPart = Readonly<{
   type: "text";
   text: string;
@@ -21,6 +28,7 @@ export type ToolContentPart = Readonly<{
 
 export type ToolExecuteResult = Readonly<{
   content: readonly ToolContentPart[];
+  images?: readonly ImageAttachment[];
   details?: unknown;
   isError?: boolean;
 }>;
@@ -94,6 +102,9 @@ export type ProviderModelConfig = Readonly<{
   maxTokens?: number;
   headers?: Readonly<Record<string, string>>;
   compat?: Readonly<Record<string, unknown>>;
+  /** Optional provider-native async persistent reasoning mode. */
+  persistentReasoning?: boolean;
+  persistentDeadline?: string;
 }>;
 
 /** Configured tool_choice vocabulary (config.toml / provider registration). */
@@ -121,6 +132,9 @@ export type ProviderRegistration = Readonly<{
   sessionHeader?: string;
   /** Per-model request format overriding `api` (model id → wire API, see providers/wire-api.ts). */
   modelApis?: Readonly<Record<string, string>>;
+  /** Default provider-native persistent reasoning opt-in and deadline. */
+  persistentReasoning?: boolean;
+  persistentDeadline?: string;
   models: readonly ProviderModelConfig[];
 }>;
 
@@ -265,6 +279,7 @@ export type ChatToolCall = Readonly<{
 export type ChatMessage = Readonly<{
   role: ChatRole;
   content: string;
+  images?: readonly ImageAttachment[];
   toolCallId?: string;
   name?: string;
   toolCalls?: readonly ChatToolCall[];
@@ -286,6 +301,12 @@ export type ChatCompletionRequest = Readonly<{
   parallelToolCalls?: boolean;
   /** Session thinking effort; providers map/clamp before the wire. */
   thinkingLevel?: ThinkingLevel;
+  /** Optional provider-native persistent reasoning request override. */
+  persistentReasoning?: boolean | Readonly<{
+    enabled: boolean;
+    deadline?: string;
+    pollIntervalMs?: number;
+  }>;
   /**
    * Provider tool_choice preference. Clients map/omit per API compatibility;
    * unsupported values are not guessed on the wire.

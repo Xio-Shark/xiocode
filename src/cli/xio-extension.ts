@@ -100,7 +100,7 @@ export async function registerRuntimeFromConfig(
   const [{ registerXioHygiene }, { registerXioEvolve, RunStore }] = await Promise.all([loadHygiene(), loadEvolve()]);
   const runStore = new RunStore({ root: config.general.runRoot });
 
-  registerXioHygiene(evolveApi, {
+  const hygiene = registerXioHygiene(evolveApi, {
     cwd: workspaceCwd,
     home,
     includeProject,
@@ -125,6 +125,34 @@ export async function registerRuntimeFromConfig(
     registerTool: (tool) => api.registerTool(tool),
     warn: (message) => console.warn(message),
     ...hygieneSecretOptions,
+  });
+
+  api.registerCommand("mcp", {
+    description: "Inspect configured MCP servers, connection states, and registered mcp__* tools.",
+    group: "diagnostics",
+    weight: 85,
+    handler: async () => {
+      const mcp = hygiene.getMcp();
+      if (!mcp) {
+        return "MCP integration is disabled or unavailable in this session.";
+      }
+      await mcp.waitUntilSettled();
+      const statuses = mcp.getStatuses();
+      const tools = mcp.getToolNames();
+      if (statuses.length === 0) {
+        return "No MCP servers configured (.mcp.json, Claude/Cursor configs, or config.toml [mcp]).";
+      }
+      const lines = [`MCP Servers (${statuses.length}):`];
+      for (const s of statuses) {
+        const err = s.error ? ` — ${s.error}` : "";
+        const state = s.ok ? "connected" : "failed";
+        lines.push(`- ${s.name}: ${state} (${s.toolNames.length} tool${s.toolNames.length === 1 ? "" : "s"}, source=${s.source})${err}`);
+      }
+      if (tools.length > 0) {
+        lines.push("", `Registered MCP tools (${tools.length}):`, ...tools.map((name) => `  ${name}`));
+      }
+      return lines.join("\n");
+    },
   });
 
   if (config.extensions.evolve?.enabled !== false) {

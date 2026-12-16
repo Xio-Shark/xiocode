@@ -12,6 +12,8 @@ import { qualifyModelId, registerConnectCommands } from "./connect-commands.ts";
 import { registerThinkingCommands } from "./thinking-commands.ts";
 import { registerPermissionCommands } from "./agent-commands.ts";
 import { registerContextCommands } from "./context-commands.ts";
+import { registerCodexInspectionCommands } from "./review-commands.ts";
+import { SubagentManager, createSubagentTools } from "./agents/index.ts";
 import { ContextCompactionController, SessionHistory, isContextCompactionError } from "./context-compaction.ts";
 import { resolveSessionTokenBudget } from "./providers/token-estimate.ts";
 import { thinkingStatusLabel } from "./thinking.ts";
@@ -52,6 +54,15 @@ import {
 import type { SubagentUiBridge } from "./explore/subagent-ui.ts";
 import { noopSubagentUiBridge } from "./explore/subagent-ui.ts";
 import { registerPlanCapability } from "./plan/index.ts";
+import {
+  DEFAULT_GOAL_PERSISTENT_CONFIG,
+  GoalDriver,
+  GoalStore,
+  isGoalTerminal,
+  registerGoalCapability,
+  type GoalPersistentConfig,
+  type GoalState,
+} from "./goal/index.ts";
 import { MergeGate, DirectRollbackGate, WorktreeSandbox, defaultAsk } from "../../extensions/xio-sandbox/src/index.ts";
 import { expandHome } from "../cli/config-parser.ts";
 import { XIO_VERSION } from "../cli/version.ts";
@@ -73,7 +84,12 @@ import {
   openSessionKernel,
   registerKernelCommand,
   setActiveKernelDomain,
+  setConfinement,
 } from "./kernel-binding.ts";
+import {
+  parseSandboxMode,
+  type CodexSandboxMode,
+} from "./sandbox-policy.ts";
 import { closeKernelSession, type KernelSession } from "./process/index.ts";
 import { createParallelEditTool, createWorkerRunner } from "./parallel-edit.ts";
 import {
@@ -88,7 +104,7 @@ import {
 import type { InteractiveIO } from "./interactive-io.ts";
 import type { ContextCompactionResult } from "./context-compaction.ts";
 import type { SessionExecution } from "./session-store.ts";
-import type { ChatMessage, ContextCompactionMode, ModelInfo, ProviderRegistration, SessionStartPayload, ThinkingLevel, TokenUsage, XioExtensionAPI } from "./types.ts";
+import type { ChatMessage, ContextCompactionMode, ImageAttachment, ModelInfo, ProviderRegistration, SessionStartPayload, ThinkingLevel, TokenUsage, XioExtensionAPI } from "./types.ts";
 import type { DoneContract } from "./verify/done-contract.ts";
 import type { SessionUiSink } from "./session-ui.ts";
 import type { LlmClient } from "./types.ts";
@@ -106,6 +122,8 @@ export type SessionOptions = Readonly<{
   runtimeConfig: XioRuntimeConfig;
   registerExtensions?: (api: XioExtensionAPI) => Promise<void> | void;
   promptOnce?: string;
+  /** Optional local image attachments paired with `promptOnce`. */
+  promptImages?: readonly ImageAttachment[];
   /**
    * stdout shape for non-interactive `-p` runs.
    * `stream-json`: only RuntimeEvent.v1 NDJSON on stdout; diagnostics on stderr.
@@ -115,6 +133,14 @@ export type SessionOptions = Readonly<{
   sessionId?: string;
   /** Escape hatch for non-interactive high-risk tools (CLI/config). */
   allowHighRisk?: boolean;
+  /** Optional Codex-aligned sandbox mode (`read-only` | `workspace-write` | `danger-full-access`). */
+  sandboxMode?: CodexSandboxMode;
+  /** Explicit permission mode override (`strict` | `auto` | `full`). */
+  permissionMode?: PermissionMode;
+  /** Allow proven-safe workspace dev/test commands inside active OS kernel confinement (`--full-auto`). */
+  autoAllowConfined?: boolean;
+  /** Optional CLI `--effort` thinking level override (clamped to model capability). */
+  thinkingLevel?: ThinkingLevel;
   /**
    * Pre-resolved project trust (tests). When omitted, resolved via ensureProjectTrust
    * using [trust] mode from runtimeConfig (default ask).
@@ -138,6 +164,16 @@ export type SessionOptions = Readonly<{
   onSessionSnapshot?: (snapshot: SessionSnapshot) => Promise<void> | void;
   model?: ModelInfo;
   initialExecution?: SessionExecution;
+  initialGoal?: GoalState;
+  persistentGoal?: Readonly<{
+    enabled?: boolean;
+    title?: string;
+    description?: string;
+    maxRounds?: number;
+    deadlineMinutes?: number;
+    maxCostUsd?: number;
+    config?: GoalPersistentConfig;
+  }>;
   /**
    * Optional write for stream-json stdout (tests). Default process.stdout.write.
    */
@@ -158,6 +194,7 @@ export type SessionSnapshot = Readonly<{
   model: ModelInfo;
   messages: readonly ChatMessage[];
   execution?: SessionExecution;
+  goal?: GoalState | null;
   workspaceLifecycle?: "active" | "retained" | "merged" | "discarded" | "clean_removed";
   /**
    * `journal` for mid-turn O(delta) WAL appends; `snapshot` (default) for full
@@ -183,7 +220,12 @@ export type PreparedSession = Readonly<{
   /** Cycle auto → full → strict → auto (Shift+Tab). */
   cyclePermissionMode: () => PermissionMode;
   compact: (focus?: string) => Promise<ContextCompactionResult>;
-  runPrompt: (prompt: string) => Promise<{
+  getGoal?: () => GoalState | undefined;
+  pauseGoal?: () => Promise<GoalState | undefined>;
+  runPrompt: (
+    prompt: string,
+    runOptions?: Readonly<{ images?: readonly ImageAttachment[] }>,
+  ) => Promise<{
     text: string;
     success: boolean;
     turns: number;
@@ -340,6 +382,21 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
   });
   registerKernelCommand(host, () => kernel);
 
+  let activeSandboxMode: CodexSandboxMode = options.sandboxMode
+    ?? (kernel?.confinement.enabled ? "workspace-write" : "danger-full-access");
+  const autoAllowConfined = options.autoAllowConfined === true;
+  if (activeSandboxMode === "workspace-write" && kernel && !kernel.confinement.enabled) {
+    try {
+      setConfinement(kernel, true, env);
+    } catch (error) {
+      sink.notify?.(
+        `workspace-write kernel confinement unavailable (${error instanceof Error ? error.message : String(error)}); `
+        + "unsafe/unallowlisted shell commands remain gated.",
+        "warning",
+      );
+    }
+  }
+
   let currentModel = model;
   let registration = host.getProvider(currentModel.provider)
     ?? (options.llmClient
@@ -384,6 +441,7 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
   let parallelToolCalls = options.runtimeConfig.providers[currentModel.provider]?.parallelToolCalls ?? true;
   let turnAbort: AbortController | undefined;
   let currentExecution: SessionExecution = options.initialExecution ?? { phase: "idle" };
+  let currentGoal: GoalState | undefined = options.initialGoal;
   let workspaceLifecycle: SessionSnapshot["workspaceLifecycle"] = "active";
   const maxSessionMessages = options.runtimeConfig.general.maxSessionMessages ?? 80;
   host.on("tool_result", async (payload) => {
@@ -392,27 +450,38 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
       ? record.call as Record<string, unknown>
       : undefined;
     const toolName = typeof call?.name === "string" ? call.name : undefined;
-    if (toolName !== "write" && toolName !== "edit") return;
+    if (toolName !== "write" && toolName !== "edit" && toolName !== "apply_patch") return;
+    const resultObj = record.result && typeof record.result === "object"
+      ? record.result as Record<string, unknown>
+      : undefined;
+    const metadataObj = resultObj?.metadata && typeof resultObj.metadata === "object"
+      ? resultObj.metadata as Record<string, unknown>
+      : undefined;
     const args = call?.args && typeof call.args === "object"
       ? call.args as Record<string, unknown>
       : undefined;
-    const filePath = typeof args?.path === "string" ? args.path : undefined;
-    if (!filePath) return;
-    const rel = path.isAbsolute(filePath)
-      ? path.relative(workspaceRoot, filePath)
-      : filePath;
-    if (rel.startsWith("..")) return;
-    try {
-      await workspacePerception.noteMutation(rel.replace(/\\/g, "/"), toolName === "write" ? "write" : "edit");
-    } catch (error) {
-      // Do not fail the tool_result path; surface refresh failure so map is not silently stale.
-      const message = error instanceof Error ? error.message : String(error);
-      workspacePerception.markRefreshFailed(error);
-      sink.setStatus?.("workspace_perception", `stale: ${message.slice(0, 80)}`);
-      sink.notify?.(
-        `workspace perception refresh failed for ${rel}: ${message}`,
-        "warn",
-      );
+    const pathsToNote: string[] = Array.isArray(metadataObj?.changedPaths)
+      ? metadataObj.changedPaths.filter((p): p is string => typeof p === "string")
+      : typeof args?.path === "string"
+        ? [args.path]
+        : [];
+    for (const filePath of pathsToNote) {
+      const rel = path.isAbsolute(filePath)
+        ? path.relative(workspaceRoot, filePath)
+        : filePath;
+      if (rel.startsWith("..")) continue;
+      try {
+        await workspacePerception.noteMutation(rel.replace(/\\/g, "/"), toolName === "write" ? "write" : "edit");
+      } catch (error) {
+        // Do not fail the tool_result path; surface refresh failure so map is not silently stale.
+        const message = error instanceof Error ? error.message : String(error);
+        workspacePerception.markRefreshFailed(error);
+        sink.setStatus?.("workspace_perception", `stale: ${message.slice(0, 80)}`);
+        sink.notify?.(
+          `workspace perception refresh failed for ${rel}: ${message}`,
+          "warn",
+        );
+      }
     }
   });
   // Latest request usage → context occupancy and running session cost for the status row.
@@ -457,6 +526,7 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
           messages,
           execution: currentExecution,
           workspaceLifecycle,
+          ...(currentGoal ? { goal: currentGoal } : {}),
           ...(meta?.compaction ? { compaction: meta.compaction } : {}),
         });
         tracer?.end(active, "success");
@@ -549,19 +619,89 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
     env,
     onThinkingLevelChanged,
   });
+  if (options.thinkingLevel !== undefined) {
+    const providerModel = findProviderModel(registration, currentModel.id);
+    const clamped = clampThinkingLevel(options.thinkingLevel, availableThinkingLevels(providerModel));
+    await applyThinkingLevel({ ...thinkingOpts, persist: false }, clamped);
+  }
   // Permission mode + high-risk gate before session_start so MCP hot-register respects filters.
   const allowHighRisk =
     options.allowHighRisk === true || options.runtimeConfig.permissions?.allowHighRisk === true;
+  const initialPermissionMode: PermissionMode | undefined = options.permissionMode
+    ?? (activeSandboxMode === "read-only" ? "strict" : undefined);
   const permission = registerPermissionCommands({
     host,
     sink,
     interactive,
+    ...(initialPermissionMode ? { initialMode: initialPermissionMode } : {}),
     allowHighRisk,
     interactiveSession,
     getTrust: () => projectTrust.decision,
     pathPolicy,
+    canAutoAllowConfined: () => Boolean(
+      kernel?.confinement.enabled
+      && (autoAllowConfined || (permission.getMode() === "full" && activeSandboxMode === "workspace-write")),
+    ),
     ...(kernel ? { recordDecision: createAuthorizationRecorder(kernel, kernelNotify) } : {}),
   });
+  const subagentManager = new SubagentManager({
+    cwd,
+    workspaceRoot,
+    pathPolicy,
+    getClient: getOrCreateClient,
+    getModel,
+    getProviderRegistration: () => registration,
+    getPermissionMode: () => permission.getMode(),
+    getTrust: () => projectTrust.decision,
+    fileWriteQueue,
+    fileShift,
+    onFileShift: (info) => emitFileShift(info, runtimeEvents, sink),
+    workspacePerception,
+    childEnv,
+  });
+  for (const tool of createSubagentTools(subagentManager)) {
+    host.registerTool(tool);
+  }
+  permission.applyFilter();
+  {
+    const prevSandboxCmd = host.getCommand("sandbox");
+    host.registerCommand("sandbox", {
+      description: "Codex sandbox profile & worktree/kernel confinement (/sandbox [read-only|workspace-write|danger-full-access|status]).",
+      group: "session",
+      weight: 70,
+      handler: async (args, ctx) => {
+        const raw = typeof args === "string" ? args.trim() : "";
+        if (raw && raw.toLowerCase() !== "status") {
+          const parsed = parseSandboxMode(raw);
+          if (!parsed) {
+            throw new Error(`unknown sandbox mode: ${raw} (use read-only | workspace-write | danger-full-access | status)`);
+          }
+          activeSandboxMode = parsed;
+          if (parsed === "read-only") {
+            permission.setMode("strict");
+          } else if (parsed === "workspace-write") {
+            if (kernel) setConfinement(kernel, true, env);
+            if (permission.getMode() === "strict") permission.setMode("auto");
+          } else {
+            if (kernel && kernel.confinement.enabled) setConfinement(kernel, false, env);
+            if (permission.getMode() === "strict") permission.setMode("auto");
+          }
+          return [
+            `Sandbox mode: ${activeSandboxMode}`,
+            `Permission mode: ${permission.getMode()}`,
+            `Kernel confinement: ${kernel ? (kernel.confinement.enabled ? `on (${kernel.confinement.driver})` : "off") : "unavailable"}`,
+          ].join("\n");
+        }
+        const wtResult = prevSandboxCmd ? await prevSandboxCmd.handler(args, ctx) : undefined;
+        const header = [
+          `Sandbox mode: ${activeSandboxMode}`,
+          `Permission mode: ${permission.getMode()}`,
+          `Kernel OS confinement: ${kernel ? (kernel.confinement.enabled ? `on (${kernel.confinement.driver})` : "off") : "unavailable"}`,
+        ].join("\n");
+        return wtResult !== undefined ? `${header}\n${String(wtResult)}` : header;
+      },
+    });
+  }
   const getRunId = async (): Promise<string | undefined> => {
     try {
       const status = await host.runCommand("status");
@@ -705,7 +845,118 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
       }
     }
   };
-  registerContextCommands({ host, compact });
+  registerContextCommands({
+    host,
+    compact,
+    getMessages: () => history.getMessages(),
+    getModelId: () => qualifyModelId(currentModel.provider, currentModel.id),
+    getContextWindow: () => findProviderModel(registration, currentModel.id)?.contextWindow,
+    getTokenBudget: () => {
+      const configured = options.runtimeConfig.general.maxSessionTokens;
+      const cw = findProviderModel(registration, currentModel.id)?.contextWindow;
+      return resolveSessionTokenBudget({ configured, contextWindow: cw });
+    },
+    getMaxMessages: () => maxSessionMessages,
+    getGoalSummary: () => {
+      const goal = goalStore.get();
+      return goal ? `${goal.id} (${goal.status}, round ${goal.round}/${goal.budget.maxRounds})` : undefined;
+    },
+  });
+
+  if (!host.getCommand("mcp")) {
+    host.registerCommand("mcp", {
+      description: "Inspect configured MCP servers and registered mcp__* tools.",
+      group: "diagnostics",
+      weight: 85,
+      handler: async () => {
+        const tools = host.listTools().filter((tool) => tool.name.startsWith("mcp__")).map((tool) => tool.name);
+        if (tools.length === 0) {
+          return "No MCP tools registered (extensions may be disabled via --xio-fast or no MCP servers configured).";
+        }
+        return `Registered MCP tools (${tools.length}):\n${tools.map((name) => `  ${name}`).join("\n")}`;
+      },
+    });
+  }
+
+  let runPromptDeferred: PreparedSession["runPrompt"] | undefined;
+  registerCodexInspectionCommands({
+    host,
+    getWorkspaceRoot: () => workspaceRoot,
+    getPermissionMode: () => permission.getMode(),
+    setPermissionMode: (mode) => permission.setMode(mode),
+    runPrompt: async (prompt) => {
+      if (!runPromptDeferred) throw new Error("session is not ready");
+      return runPromptDeferred(prompt);
+    },
+  });
+
+  const hasDoneContractCheck = () => Boolean((verify.enabled && verify.commands.length > 0) || railBridge);
+  const basePersistent = options.persistentGoal?.config
+    ?? options.runtimeConfig.persistent
+    ?? DEFAULT_GOAL_PERSISTENT_CONFIG;
+  const persistentConfig: GoalPersistentConfig = {
+    ...basePersistent,
+    ...(options.persistentGoal?.maxRounds !== undefined
+      ? { defaultMaxRounds: options.persistentGoal.maxRounds }
+      : {}),
+    ...(options.persistentGoal?.deadlineMinutes !== undefined
+      ? { defaultDeadlineMinutes: options.persistentGoal.deadlineMinutes }
+      : {}),
+    ...(options.persistentGoal?.maxCostUsd !== undefined
+      ? { defaultMaxCostUsd: options.persistentGoal.maxCostUsd }
+      : {}),
+  };
+  const goalStore = new GoalStore({
+    workspaceRoot,
+    config: persistentConfig,
+    runtimeEvents,
+    initialGoal: options.initialGoal,
+    getKernelSession: async () => kernel,
+    onGoalChanged: async (next) => {
+      currentGoal = next;
+      sink.setStatus?.(
+        "goal",
+        next && !isGoalTerminal(next.status)
+          ? `goal:${next.status} ${next.round}/${next.budget.maxRounds}`
+          : "",
+      );
+      await options.onSessionSnapshot?.({
+        model: currentModel,
+        messages: history.getMessages(),
+        execution: currentExecution,
+        workspaceLifecycle,
+        goal: next ?? null,
+      });
+    },
+  });
+  await goalStore.restoreFromKernelIfMissing();
+  currentGoal = goalStore.get() ?? currentGoal;
+  if (options.persistentGoal?.title) {
+    await goalStore.create({
+      title: options.persistentGoal.title,
+      description: options.persistentGoal.description ?? options.persistentGoal.title,
+      maxRounds: options.persistentGoal.maxRounds,
+      deadlineMinutes: options.persistentGoal.deadlineMinutes,
+      maxCostUsd: options.persistentGoal.maxCostUsd,
+      armed: true,
+    });
+  } else if (options.persistentGoal?.enabled) {
+    goalStore.setPersistentNextTurn(true);
+  }
+  registerGoalCapability(host, {
+    workspaceRoot,
+    store: goalStore,
+    hasDoneContract: hasDoneContractCheck,
+  });
+  const goalDriver = new GoalDriver({
+    store: goalStore,
+    hasDoneContract: hasDoneContractCheck,
+    getCostUsd: () => costMeter.summary().costUsd ?? undefined,
+    contextCompaction,
+    getKernelSession: async () => kernel,
+    getSignal: createTurnSignal,
+    sink,
+  });
 
   // Surface workspace identity so TUI + agent know main vs worktree.
   {
@@ -750,10 +1001,20 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
     setPermissionMode: (mode) => permission.setMode(mode),
     cyclePermissionMode: () => permission.cycleMode(),
     compact: (focus) => compact("manual", focus),
+    getGoal: () => goalStore.get(),
+    pauseGoal: () => goalStore.pause(),
     workspacePerception,
     waitForIdle: () => harness.waitForIdle(),
     getHarnessPhase: () => harness.phase,
-    runPrompt: createPromptRunner({
+    runPrompt: (runPromptDeferred = createPromptRunner({
+      goalDriver,
+      getPersistentReasoning: () => {
+        const goal = goalStore.get();
+        if (!goal || !goalStore.hasArmedGoal() || !persistentConfig.nativeReasoning) {
+          return undefined;
+        }
+        return { enabled: true };
+      },
       host,
       immunityStore,
       repoId,
@@ -862,6 +1123,7 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
             model: currentModel,
             messages: checkpoint.messages,
             execution: currentExecution,
+            ...(currentGoal ? { goal: currentGoal } : {}),
             durability: turnComplete ? "snapshot" : "journal",
           });
           tracer?.end(active, "success");
@@ -874,7 +1136,7 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
       history,
       contextCompaction,
       runtimeEvents,
-    }),
+    })),
     close: createSessionCloser({
       host,
       mergeGate,
@@ -889,9 +1151,11 @@ export async function prepareSession(options: SessionOptions): Promise<PreparedS
         await history.persist();
       },
       onClosed: () => {
+        void subagentManager.closeAll();
         secretEnvironment.dispose();
       },
       afterClosed: async () => {
+        await subagentManager.closeAll().catch(() => undefined);
         setActiveKernelDomain(undefined);
         const refusal = await closeKernelSession();
         if (refusal) {
@@ -1196,7 +1460,12 @@ export async function runSession(options: SessionOptions): Promise<number> {
   }
   try {
     if (options.promptOnce !== undefined) {
-      const result = await session.runPrompt(options.promptOnce);
+      const result = await session.runPrompt(
+        options.promptOnce,
+        options.promptImages && options.promptImages.length > 0
+          ? { images: options.promptImages }
+          : undefined,
+      );
       return result.success ? 0 : 1;
     }
     if (!tracer?.getSpans().some((span) => span.name === "first_frame")) {

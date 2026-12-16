@@ -60,6 +60,8 @@ export function providerRegistration(provider: XioProviderConfig, extraModels: r
     toolChoiceScope: provider.toolChoiceScope,
     sessionHeader: provider.sessionHeader ?? defaultSessionHeader(provider.baseUrl),
     ...(provider.modelApis ? { modelApis: provider.modelApis } : {}),
+    ...(provider.persistentReasoning !== undefined ? { persistentReasoning: provider.persistentReasoning } : {}),
+    ...(provider.persistentDeadline !== undefined ? { persistentDeadline: provider.persistentDeadline } : {}),
     models: modelIds.map((id) => ({
       id,
       name: id,
@@ -71,6 +73,8 @@ export function providerRegistration(provider: XioProviderConfig, extraModels: r
       maxTokens: provider.maxTokens ?? 8192,
       headers: provider.headers,
       compat: provider.compat,
+      ...(provider.persistentReasoning !== undefined ? { persistentReasoning: provider.persistentReasoning } : {}),
+      ...(provider.persistentDeadline !== undefined ? { persistentDeadline: provider.persistentDeadline } : {}),
     })),
   };
 }
@@ -85,6 +89,7 @@ export function defaultSessionHeader(baseUrl: string | undefined): string | unde
 }
 
 export function providerApi(kind: string): string {
+  if (kind === "openai-responses") return "openai-responses";
   if (kind === "anthropic") return "anthropic-messages";
   if (kind === "mistral") return "mistral-conversations";
   if (kind === "google") return "google-generative-ai";

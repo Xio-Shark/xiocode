@@ -247,7 +247,7 @@ function openAiBody(
   const maxTokens = request.maxTokens ?? controls.maxTokens;
   const body: Record<string, unknown> = {
     model: request.model,
-    messages: buildOpenAiMessages(request.messages),
+    messages: buildOpenAiMessages(request.messages, modelAcceptsImageInput(model)),
     tools: request.tools,
     max_tokens: maxTokens,
     temperature: request.temperature,
@@ -468,7 +468,11 @@ function anthropicBody(
     model: request.model,
     max_tokens: request.maxTokens ?? controls.maxTokens ?? 8192,
     system,
-    messages: buildAnthropicMessages(request.messages, controls.promptCache),
+    messages: buildAnthropicMessages(
+      request.messages,
+      controls.promptCache,
+      modelAcceptsImageInput(model),
+    ),
     tools,
     stream,
   };
@@ -541,9 +545,15 @@ export function modelConfig(
   return registration.models.find((model) => model.id === modelId);
 }
 
+export function modelAcceptsImageInput(model: ProviderModelConfig | undefined): boolean {
+  if (!model?.input || model.input.length === 0) return true;
+  return model.input.includes("image");
+}
+
 function buildAnthropicMessages(
   messages: readonly ChatMessage[],
   promptCache: boolean,
+  acceptImages = true,
 ): Array<Record<string, unknown>> {
   const nonSystem = messages.filter((message) => message.role !== "system");
   if (nonSystem.length === 0) return [];
@@ -560,7 +570,7 @@ function buildAnthropicMessages(
   // as the model calls two tools in one turn.
   const out: Array<Record<string, unknown>> = [];
   nonSystem.forEach((message, index) => {
-    const converted = toAnthropicMessage(message, index === breakpointIndex);
+    const converted = toAnthropicMessage(message, index === breakpointIndex, acceptImages);
     const previous = out[out.length - 1];
     if (message.role === "tool" && index > 0 && nonSystem[index - 1]?.role === "tool" && previous) {
       (previous.content as unknown[]).push(...(converted.content as unknown[]));
@@ -571,13 +581,37 @@ function buildAnthropicMessages(
   return out;
 }
 
-function toAnthropicMessage(message: ChatMessage, withBreakpoint = false): Record<string, unknown> {
+function toAnthropicMessage(
+  message: ChatMessage,
+  withBreakpoint = false,
+  acceptImages = true,
+): Record<string, unknown> {
   const cacheControl = withBreakpoint ? { type: "ephemeral" } : undefined;
+  const images = message.images ?? [];
   if (message.role === "tool") {
+    const contentBlocks: Array<Record<string, unknown>> = [];
+    if (message.content.length > 0 || images.length === 0) {
+      contentBlocks.push({
+        type: "text",
+        text: images.length > 0 && !acceptImages
+          ? `${message.content}${message.content ? "\n" : ""}[image omitted: active model does not support image input]`
+          : message.content,
+      });
+    }
+    if (acceptImages) {
+      for (const img of images) {
+        contentBlocks.push({
+          type: "image",
+          source: { type: "base64", media_type: img.mimeType, data: img.data },
+        });
+      }
+    }
     const resultBlock: Record<string, unknown> = {
       type: "tool_result",
       tool_use_id: message.toolCallId,
-      content: message.content,
+      content: contentBlocks.length === 1 && contentBlocks[0]?.type === "text"
+        ? String(contentBlocks[0].text ?? "")
+        : contentBlocks,
       ...(cacheControl ? { cache_control: cacheControl } : {}),
     };
     return {
@@ -605,6 +639,25 @@ function toAnthropicMessage(message: ChatMessage, withBreakpoint = false): Recor
       role: "assistant",
       content: blocks,
     };
+  }
+  if (message.role === "user" && images.length > 0) {
+    if (!acceptImages) {
+      const text = `${message.content}${message.content ? "\n" : ""}[image omitted: active model does not support image input]`;
+      return cacheControl
+        ? { role: "user", content: [{ type: "text", text, cache_control: cacheControl }] }
+        : { role: "user", content: text };
+    }
+    const blocks: Array<Record<string, unknown>> = [
+      ...(message.content.length > 0 ? [{ type: "text", text: message.content }] : []),
+      ...images.map((img) => ({
+        type: "image",
+        source: { type: "base64", media_type: img.mimeType, data: img.data },
+      })),
+    ];
+    if (cacheControl && blocks.length > 0) {
+      blocks[blocks.length - 1] = { ...blocks[blocks.length - 1]!, cache_control: cacheControl };
+    }
+    return { role: "user", content: blocks };
   }
   if (cacheControl) {
     return {
@@ -691,7 +744,10 @@ function openAiReasoningText(
   return undefined;
 }
 
-function buildOpenAiMessages(messages: readonly ChatMessage[]): Array<Record<string, unknown>> {
+function buildOpenAiMessages(
+  messages: readonly ChatMessage[],
+  acceptImages = true,
+): Array<Record<string, unknown>> {
   if (messages.length === 0) return [];
   // For DeepSeek and OpenAI-compatible providers, consolidate consecutive leading system messages
   // into a single canonical system prompt at index 0. This ensures maximum KV cache / prefix-cache
@@ -715,21 +771,42 @@ function buildOpenAiMessages(messages: readonly ChatMessage[]): Array<Record<str
   }
 
   for (let i = leadingSystemCount; i < messages.length; i += 1) {
-    result.push(toOpenAiMessage(messages[i]!));
+    result.push(...toOpenAiMessages(messages[i]!, acceptImages));
   }
   return result;
 }
 
-function toOpenAiMessage(message: ChatMessage): Record<string, unknown> {
+function toOpenAiMessages(message: ChatMessage, acceptImages = true): Array<Record<string, unknown>> {
+  const images = message.images ?? [];
   if (message.role === "tool") {
-    return {
+    if (images.length > 0 && !acceptImages) {
+      return [{
+        role: "tool",
+        tool_call_id: message.toolCallId,
+        content: `${message.content}${message.content ? "\n" : ""}[image omitted: active model does not support image input]`,
+      }];
+    }
+    const items: Array<Record<string, unknown>> = [{
       role: "tool",
       tool_call_id: message.toolCallId,
       content: message.content,
-    };
+    }];
+    if (images.length > 0 && acceptImages) {
+      items.push({
+        role: "user",
+        content: [
+          { type: "text", text: `[attached image from ${message.name ?? "tool"} (${message.toolCallId ?? "call"})]` },
+          ...images.map((img) => ({
+            type: "image_url",
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          })),
+        ],
+      });
+    }
+    return items;
   }
   if (message.role === "assistant" && message.toolCalls && message.toolCalls.length > 0) {
-    return {
+    return [{
       role: "assistant",
       content: message.content || null,
       tool_calls: message.toolCalls.map((call) => ({
@@ -740,12 +817,30 @@ function toOpenAiMessage(message: ChatMessage): Record<string, unknown> {
           arguments: JSON.stringify(call.arguments),
         },
       })),
-    };
+    }];
   }
-  return {
+  if (message.role === "user" && images.length > 0) {
+    if (!acceptImages) {
+      return [{
+        role: "user",
+        content: `${message.content}${message.content ? "\n" : ""}[image omitted: active model does not support image input]`,
+      }];
+    }
+    return [{
+      role: "user",
+      content: [
+        ...(message.content.length > 0 ? [{ type: "text", text: message.content }] : []),
+        ...images.map((img) => ({
+          type: "image_url",
+          image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+        })),
+      ],
+    }];
+  }
+  return [{
     role: message.role,
     content: message.content,
-  };
+  }];
 }
 
 export function toolCallArguments(value: string | undefined): Pick<ChatToolCall, "arguments" | "argumentError"> {

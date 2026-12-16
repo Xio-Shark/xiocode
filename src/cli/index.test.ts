@@ -324,7 +324,46 @@ describe("parseXioArgs", () => {
 
   it("rejects leftover flags alongside a positional prompt instead of dropping either side", () => {
     expect(() => parseXioArgs(["explain", "--help"])).toThrow(/unexpected flag/);
-    expect(() => parseXioArgs(["--model", "deepseek"])).toThrow(/unexpected flag/);
+    expect(() => parseXioArgs(["--unknown-flag", "deepseek"])).toThrow(/Unknown option/);
+  });
+
+  it("parses Codex-aligned flags, exec, and review subcommands", () => {
+    const parsed = parseXioArgs([
+      "exec",
+      "-m",
+      "astra/gpt-6.3-astra",
+      "--effort",
+      "high",
+      "-C",
+      "/tmp",
+      "-i",
+      "shot.png",
+      "--full-auto",
+      "--json",
+      "-o",
+      "out.json",
+      "--output-schema",
+      "schema.json",
+      "--ephemeral",
+      "-",
+    ]);
+    expect(parsed.subcommand).toBe("exec");
+    expect(parsed.model).toBe("astra/gpt-6.3-astra");
+    expect(parsed.thinkingLevel).toBe("high");
+    expect(parsed.cwdOverride).toBe("/tmp");
+    expect(parsed.images).toEqual(["shot.png"]);
+    expect(parsed.fullAuto).toBe(true);
+    expect(parsed.outputFormat).toBe("stream-json");
+    expect(parsed.outputLastMessage).toBe("out.json");
+    expect(parsed.outputSchema).toBe("schema.json");
+    expect(parsed.ephemeral).toBe(true);
+    expect(parsed.promptFromStdin).toBe(true);
+
+    const rev = parseXioArgs(["review", "--base", "main", "check security"]);
+    expect(rev.subcommand).toBe("review");
+    expect(rev.reviewTarget).toEqual({ kind: "base", branch: "main" });
+    expect(rev.sandboxMode).toBe("read-only");
+    expect(rev.promptOnce).toBe("check security");
   });
 
   it("suggests closest flags for unknown options with exitCode 2", () => {
@@ -335,9 +374,10 @@ describe("parseXioArgs", () => {
       expect(err).toBeInstanceOf(CliUsageError);
       expect((err as CliUsageError).exitCode).toBe(2);
       expect((err as Error).message).toContain("Unknown option / unexpected flag '--bogus'");
-      expect((err as Error).message).toContain('Did you mean "--help"?');
+      expect((err as Error).message).toContain('Did you mean "--goal"?');
     }
 
+    expect(() => parseXioArgs(["--hep"])).toThrow(/Did you mean "--help"\?/);
     expect(() => parseXioArgs(["--promt", "hi"])).toThrow(/Did you mean "--prompt"\?/);
     expect(() => parseXioArgs(["--fast"])).toThrow(/Did you mean "--xio-fast"\?/);
     expect(() => parseXioArgs(["--cont"])).toThrow(/Did you mean "--continue"\?/);

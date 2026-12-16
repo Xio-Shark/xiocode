@@ -48,6 +48,12 @@ export const RUNTIME_EVENT_NAMES = [
   "workspace.file_shifted",
   /** MCP server connection states changed (connecting → ok / failed). */
   "mcp.status",
+  /** Persistent Mode goal created or transitioned state. */
+  "goal.updated",
+  /** Persistent Mode round started. */
+  "goal.round",
+  /** Persistent Mode entered kernel-backed wait/rest state. */
+  "goal.resting",
 ] as const;
 
 export type RuntimeEventName = (typeof RUNTIME_EVENT_NAMES)[number];

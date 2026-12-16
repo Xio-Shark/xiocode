@@ -12,6 +12,11 @@ import {
   type PermissionMode,
 } from "./permission-mode.ts";
 import {
+  approvalPolicyForPermissionMode,
+  parseApprovalPolicy,
+  type CodexApprovalPolicy,
+} from "./sandbox-policy.ts";
+import {
   highRiskPolicyForMode,
   registerToolPermissionGate,
   SHELL_COMMAND_POLICY,
@@ -41,10 +46,10 @@ export type PermissionCommandOptions = Readonly<{
   getTrust?: () => import("./project-trust.ts").TrustDecision;
   /** Authorization ledger sink (kernel journal); also receives mode switches. */
   recordDecision?: (fact: import("./tool-permission.ts").AuthorizationFact) => void;
-  /**
-   * Session workspace path policy for exact one-tool-call outside read/search grants.
-   */
+  /** Session workspace path policy for exact one-tool-call outside read/search grants. */
   pathPolicy?: import("./workspace-path-policy.ts").WorkspacePathPolicy;
+  /** Optional confined-dev command auto-allow predicate (only active when kernel confinement is enabled). */
+  canAutoAllowConfined?: () => boolean;
 }>;
 
 /** @deprecated Use PermissionCommandOptions */
@@ -77,6 +82,7 @@ export function registerPermissionCommands(
     ...(options.highRiskPolicy ? { highRiskPolicy: options.highRiskPolicy } : {}),
     ...(options.getTrust ? { getTrust: options.getTrust } : {}),
     ...(options.pathPolicy ? { pathPolicy: options.pathPolicy } : {}),
+    ...(options.canAutoAllowConfined ? { canAutoAllowConfined: options.canAutoAllowConfined } : {}),
     ...(options.recordDecision ? { recordDecision: options.recordDecision } : {}),
   });
 
@@ -166,6 +172,32 @@ export function registerPermissionCommands(
         "Note: /bypass sets permission full (idempotent). It does not skip unsafe/complex shell,",
         "merge, rollback, trust, or path-grant confirms. Restore with /permission auto or /bypass off.",
       ].join("\n");
+    },
+  });
+
+  options.host.registerCommand("approvals", {
+    description: "Codex approval policy view/switch: untrusted | on-request | never.",
+    group: "common",
+    weight: 49,
+    handler: async (args?: unknown) => {
+      const raw = typeof args === "string" ? args.trim() : "";
+      if (!raw) {
+        const policy: CodexApprovalPolicy = approvalPolicyForPermissionMode(mode);
+        return [
+          `Approval policy: ${policy} (xiocode permission: ${mode})`,
+          "  untrusted  → strict (read/search only)",
+          "  on-request → auto (ask before high-risk exec/network tools)",
+          "  never      → full (auto-allow tools; unsafe shell still blocked/asked unless confined --full-auto)",
+          "Usage: /approvals <untrusted|on-request|never>",
+        ].join("\n");
+      }
+      const parsed = parseApprovalPolicy(raw.split(/\s+/)[0] ?? "");
+      if (!parsed) {
+        throw new Error(`unknown approval policy: ${raw} (use untrusted | on-request | never)`);
+      }
+      const mappedMode = parsed === "untrusted" ? "strict" : parsed === "never" ? "full" : "auto";
+      setMode(mappedMode);
+      return `Approval policy set to ${parsed} (permission: ${mappedMode}).`;
     },
   });
 

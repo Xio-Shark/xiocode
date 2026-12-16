@@ -8,7 +8,18 @@ import { toolRisk, type ToolRiskClass } from "./tool-risk.ts";
 export type PermissionMode = "strict" | "auto" | "full";
 
 /** Read/search-oriented tools allowed in strict mode. */
-const STRICT_ALLOWED = new Set(["read", "grep", "glob", "skill", "explore"]);
+const STRICT_ALLOWED = new Set([
+  "read",
+  "view_image",
+  "grep",
+  "glob",
+  "skill",
+  "explore",
+  "spawn_agent",
+  "send_input",
+  "wait_agent",
+  "close_agent",
+]);
 
 export const DEFAULT_PERMISSION_MODE: PermissionMode = "auto";
 

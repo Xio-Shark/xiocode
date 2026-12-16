@@ -1,15 +1,19 @@
 import path from "node:path";
-import { lstat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 
 import { WorktreeSandbox } from "../../extensions/xio-sandbox/src/worktree-sandbox.ts";
 import { refreshPriceCatalog } from "../runtime/pricing-catalog.ts";
 import { runSession } from "../runtime/session.ts";
+import { resolveCodexPolicy } from "../runtime/sandbox-policy.ts";
+import { buildReviewPrompt } from "../runtime/review.ts";
+import { loadCliImageFile } from "../runtime/tools/image-input.ts";
 import {
   migrateSensitiveLocalState,
   resolveSensitiveLocalStatePaths,
 } from "../runtime/private-fs.ts";
+import { CliUsageError, shouldUseInk } from "./cli-args.ts";
+import { resolveCliModelOverride, runSessionWithCodexOptions } from "./codex-commands.ts";
 import { prepareLaunch } from "./launch.ts";
-import { shouldUseInk } from "./cli-args.ts";
 import { createSessionStore, resolveResume } from "./session-resume.ts";
 import { recoverStoredSession } from "../runtime/session-recovery.ts";
 import { createTimelineRecorder } from "../runtime/session-timeline.ts";
@@ -53,7 +57,14 @@ export async function runAgentCli(
     return pruneUnusedSessions(store, { apply: xioArgs.resume.apply, write });
   }
 
-  const cwd = process.cwd();
+  let cwd = process.cwd();
+  if (xioArgs.cwdOverride) {
+    cwd = path.resolve(cwd, xioArgs.cwdOverride);
+    const info = await stat(cwd).catch(() => undefined);
+    if (!info?.isDirectory()) {
+      throw new CliUsageError(`--cd directory does not exist or is not a directory: ${xioArgs.cwdOverride}`, 2);
+    }
+  }
   const wantInk = shouldUseInk(
     xioArgs,
     {
@@ -168,15 +179,76 @@ async function runPreparedLaunch(input: Readonly<{
   earlyBoot?: import("../tui/early-boot.ts").EarlyBootHandle;
   updateNotice?: Promise<string | null>;
 }>): Promise<number> {
+  let effectivePrompt = input.xioArgs.promptOnce ?? (
+    input.xioArgs.goal && !shouldUseInk(input.xioArgs, undefined, input.launch.env ?? process.env)
+      ? input.xioArgs.goal
+      : undefined
+  );
+
+  if (input.xioArgs.subcommand === "review") {
+    const bundle = await buildReviewPrompt(
+      input.launch.cwd,
+      input.xioArgs.reviewTarget ?? { kind: "uncommitted" },
+      effectivePrompt,
+    );
+    if (bundle.empty) {
+      input.earlyBoot?.unmount();
+      if (input.xioArgs.outputLastMessage) {
+        const { writeOutputLastMessageFile } = await import("./codex-commands.ts");
+        await writeOutputLastMessageFile(input.launch.cwd, input.xioArgs.outputLastMessage, "No changes to review.\n");
+      }
+      process.stdout.write(`No changes to review (${bundle.label}).\n`);
+      return 0;
+    }
+    effectivePrompt = bundle.prompt;
+  }
+
+  const promptImages = input.xioArgs.images && input.xioArgs.images.length > 0
+    ? await Promise.all(input.xioArgs.images.map((p) => loadCliImageFile(input.launch.cwd, p)))
+    : undefined;
+
+  const codexPolicy = resolveCodexPolicy({
+    sandboxMode: input.xioArgs.sandboxMode,
+    approvalPolicy: input.xioArgs.approvalPolicy,
+    fullAuto: input.xioArgs.fullAuto,
+    allowHighRisk: input.xioArgs.allowHighRisk,
+    configuredAllowHighRisk: input.launch.runtimeConfig.permissions?.allowHighRisk,
+  });
+
+  const modelOverride = resolveCliModelOverride(
+    input.launch.runtimeConfig,
+    restoredModel(input.stored),
+    input.xioArgs.model,
+    input.xioArgs.provider,
+  );
+
   const sessionOptions = createLaunchSessionOptions({
     launch: input.launch,
     store: input.store,
     stored: input.stored,
     recovered: input.recovered,
     sessionId: input.sessionId,
-    promptOnce: input.xioArgs.promptOnce,
+    promptOnce: effectivePrompt,
+    promptImages,
+    modelOverride,
+    thinkingLevel: input.xioArgs.thinkingLevel,
+    sandboxMode: input.xioArgs.sandboxMode ?? (input.xioArgs.fullAuto ? "workspace-write" : undefined),
+    permissionMode: (input.xioArgs.sandboxMode || input.xioArgs.approvalPolicy || input.xioArgs.fullAuto)
+      ? codexPolicy.permissionMode
+      : undefined,
+    autoAllowConfined: codexPolicy.autoAllowConfined,
+    ephemeral: input.xioArgs.ephemeral,
     outputFormat: input.xioArgs.outputFormat,
-    allowHighRisk: input.xioArgs.allowHighRisk,
+    allowHighRisk: input.xioArgs.allowHighRisk || codexPolicy.allowHighRisk,
+    persistentGoal: (input.xioArgs.persistent || input.xioArgs.goal)
+      ? {
+          enabled: true,
+          ...(input.xioArgs.goal ? { title: input.xioArgs.goal, description: input.xioArgs.goal } : {}),
+          ...(input.xioArgs.maxRounds !== undefined ? { maxRounds: input.xioArgs.maxRounds } : {}),
+          ...(input.xioArgs.deadlineMinutes !== undefined ? { deadlineMinutes: input.xioArgs.deadlineMinutes } : {}),
+          ...(input.xioArgs.maxCostUsd !== undefined ? { maxCostUsd: input.xioArgs.maxCostUsd } : {}),
+        }
+      : undefined,
   });
   const inkEnv = input.launch.env ?? process.env;
   if (shouldUseInk(
@@ -204,6 +276,13 @@ async function runPreparedLaunch(input: Readonly<{
   void deliverUpdateNotice(input.updateNotice, (message) => {
     process.stderr.write(`${message}\n`);
   });
+  if (input.xioArgs.outputSchema || input.xioArgs.outputLastMessage) {
+    return runSessionWithCodexOptions(sessionOptions, {
+      cwd: input.launch.cwd,
+      ...(input.xioArgs.outputSchema ? { outputSchemaPath: input.xioArgs.outputSchema } : {}),
+      ...(input.xioArgs.outputLastMessage ? { outputLastMessagePath: input.xioArgs.outputLastMessage } : {}),
+    });
+  }
   return runSession(sessionOptions);
 }
 
@@ -215,8 +294,16 @@ export function createLaunchSessionOptions(input: Readonly<{
   recovered?: ReturnType<typeof recoverStoredSession>;
   sessionId: string;
   promptOnce?: string;
+  promptImages?: SessionOptions["promptImages"];
+  modelOverride?: SessionOptions["model"];
+  thinkingLevel?: SessionOptions["thinkingLevel"];
+  sandboxMode?: SessionOptions["sandboxMode"];
+  permissionMode?: SessionOptions["permissionMode"];
+  autoAllowConfined?: boolean;
+  ephemeral?: boolean;
   outputFormat?: SessionOptions["outputFormat"];
   allowHighRisk?: boolean;
+  persistentGoal?: SessionOptions["persistentGoal"];
 }>): SessionOptions {
   return {
     cwd: input.launch.cwd,
@@ -225,45 +312,55 @@ export function createLaunchSessionOptions(input: Readonly<{
     env: input.launch.env,
     secretEnvironment: input.launch.secretEnvironment,
     promptOnce: input.promptOnce,
+    ...(input.promptImages ? { promptImages: input.promptImages } : {}),
     outputFormat: input.outputFormat,
     sessionId: input.sessionId,
     // Direct mode snapshots the repository (git root); worktree mode its worktree.
     kernelWorkspaceRoot: input.launch.worktree ? input.launch.cwd : input.launch.mainRoot,
     allowHighRisk: input.allowHighRisk,
+    ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
+    ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
+    ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+    ...(input.autoAllowConfined ? { autoAllowConfined: true } : {}),
     sessionStart: input.launch.sessionStart,
     initialMessages: input.recovered?.messages ?? input.stored?.messages,
     initialExecution: input.recovered?.execution,
-    model: restoredModel(input.stored),
-    onRuntimeEvent: createTimelineRecorder(input.store, input.sessionId),
-    onSessionSnapshot: (snapshot) => input.store.save({
-      id: input.sessionId,
-      model: snapshot.model,
-      cwd: input.launch.cwd,
-      mainRoot: input.launch.mainRoot,
-      worktreePath: input.launch.worktree?.worktreePath,
-      messages: snapshot.messages,
-      workspace: input.launch.worktree ? {
-        mode: "worktree",
-        lifecycle: snapshot.workspaceLifecycle ?? "active",
-        main_root: input.launch.worktree.mainRoot,
-        worktree_path: input.launch.worktree.worktreePath,
-        branch: input.launch.worktree.branch,
-        base_ref: input.launch.worktree.baseRef,
-        baseline_tree: input.launch.worktree.baselineTree,
-        repo_id: input.launch.worktree.repoId,
-        session_id: input.launch.worktree.sessionId,
-        epoch: input.recovered?.workspace?.epoch ?? 0,
-      } : {
-        mode: "main",
-        lifecycle: snapshot.workspaceLifecycle ?? "active",
-        main_root: input.launch.mainRoot,
-        epoch: input.recovered?.workspace?.epoch ?? 0,
-      },
-      execution: snapshot.execution,
-      createdAt: input.stored?.metadata.created_at,
-      durability: snapshot.durability ?? "snapshot",
-      ...(snapshot.compaction ? { compaction: snapshot.compaction } : {}),
-    }).then(() => undefined),
+    initialGoal: input.recovered?.goal ?? input.stored?.goal,
+    ...(input.persistentGoal ? { persistentGoal: input.persistentGoal } : {}),
+    model: input.modelOverride ?? restoredModel(input.stored),
+    onRuntimeEvent: input.ephemeral ? undefined : createTimelineRecorder(input.store, input.sessionId),
+    onSessionSnapshot: input.ephemeral
+      ? undefined
+      : (snapshot) => input.store.save({
+          id: input.sessionId,
+          model: snapshot.model,
+          cwd: input.launch.cwd,
+          mainRoot: input.launch.mainRoot,
+          worktreePath: input.launch.worktree?.worktreePath,
+          messages: snapshot.messages,
+          workspace: input.launch.worktree ? {
+            mode: "worktree",
+            lifecycle: snapshot.workspaceLifecycle ?? "active",
+            main_root: input.launch.worktree.mainRoot,
+            worktree_path: input.launch.worktree.worktreePath,
+            branch: input.launch.worktree.branch,
+            base_ref: input.launch.worktree.baseRef,
+            baseline_tree: input.launch.worktree.baselineTree,
+            repo_id: input.launch.worktree.repoId,
+            session_id: input.launch.worktree.sessionId,
+            epoch: input.recovered?.workspace?.epoch ?? 0,
+          } : {
+            mode: "main",
+            lifecycle: snapshot.workspaceLifecycle ?? "active",
+            main_root: input.launch.mainRoot,
+            epoch: input.recovered?.workspace?.epoch ?? 0,
+          },
+          execution: snapshot.execution,
+          createdAt: input.stored?.metadata.created_at,
+          durability: snapshot.durability ?? "snapshot",
+          ...(snapshot.goal !== undefined ? { goal: snapshot.goal } : {}),
+          ...(snapshot.compaction ? { compaction: snapshot.compaction } : {}),
+        }).then(() => undefined),
     registerExtensions: createExtensionRegistrar(input.launch),
   };
 }

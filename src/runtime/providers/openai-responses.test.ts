@@ -176,9 +176,134 @@ describe("OpenAI Responses client", () => {
     await expect(drain()).rejects.toThrow("before a terminal response event");
   });
 
+  it("ignores trailing [DONE] SSE sentinel after response.completed", async () => {
+    const body = [
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "OK" })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 4, output_tokens: 1 } } })}\n\n`,
+      ": keep-alive\n\n",
+      "data: [DONE]\n\n",
+    ].join("");
+    const { fetchImpl } = capture(() => new Response(body, { status: 200 }));
+    const client = createLlmClient({ registration: OPENCODE, apiKey: "k", fetchImpl });
+    const events: StreamEvent[] = [];
+    for await (const event of client.completeStream!({ model: "gpt-6.3-astra", messages: [] })) {
+      events.push(event);
+    }
+    expect(events.find((event) => event.type === "done")).toMatchObject({ type: "done", content: "OK" });
+  });
+
+  it("attaches session prompt_cache_key and extracts output_item.done function calls", async () => {
+    const body = [
+      `event: response.output_item.done\ndata: ${JSON.stringify({
+        type: "response.output_item.done",
+        output_index: 0,
+        item: { type: "function_call", call_id: "c_done", name: "apply_patch", arguments: "{\"patch\":\"x\"}" },
+      })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: { usage: { input_tokens: 12, output_tokens: 4 } },
+      })}\n\n`,
+    ].join("");
+    const { calls, fetchImpl } = capture(() => new Response(body, { status: 200 }));
+    const client = createLlmClient({
+      registration: OPENCODE,
+      apiKey: "k",
+      fetchImpl,
+      identity: { sessionId: "sess-cache-123" },
+    });
+    const events: StreamEvent[] = [];
+    for await (const event of client.completeStream!({ model: "gpt-6.3-astra", messages: [] })) {
+      events.push(event);
+    }
+    expect(calls[0]!.body.prompt_cache_key).toBe("sess-cache-123");
+    expect(events.find((event) => event.type === "done")).toMatchObject({
+      type: "done",
+      toolCalls: [{ id: "c_done", name: "apply_patch", arguments: { patch: "x" } }],
+    });
+  });
+
   it("rejects a failed non-streaming response even when HTTP status is 200", async () => {
     const { fetchImpl } = capture(json({ status: "failed", error: { message: "upstream failed" } }));
     const client = createLlmClient({ registration: OPENCODE, apiKey: "k", fetchImpl });
     await expect(client.complete({ model: "gpt-6-luna", messages: [] })).rejects.toThrow("upstream failed");
+  });
+
+  it("submits persistent reasoning as background=true with clock tool and polls GET /responses/{id}", async () => {
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let pollCount = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      requests.push({ url, method, body });
+      if (method === "POST") {
+        return json({ id: "resp_bg_1", status: "queued" })();
+      }
+      pollCount += 1;
+      if (pollCount === 1) {
+        return json({ id: "resp_bg_1", status: "in_progress" })();
+      }
+      return json({
+        id: "resp_bg_1",
+        status: "completed",
+        output: [
+          { type: "reasoning", summary: [{ type: "summary_text", text: "checked timer and state" }] },
+          { type: "message", content: [{ type: "output_text", text: "all finished" }] },
+        ],
+        usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+      })();
+    };
+
+    const client = createLlmClient({ registration: OPENCODE, apiKey: "k", fetchImpl });
+    const streamEvents: string[] = [];
+    let doneText = "";
+    for await (const event of client.completeStream!({
+      model: "gpt-6.3-astra",
+      thinkingLevel: "max",
+      persistentReasoning: { enabled: true, deadline: "24h", pollIntervalMs: 5 },
+      messages: [{ role: "user", content: "finish it" }],
+      tools: [{ type: "function", function: { name: "bash", description: "run bash", parameters: { type: "object" } } }],
+    })) {
+      streamEvents.push(event.type);
+      if (event.type === "done") doneText = event.content;
+    }
+
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      "POST https://opencode.ai/zen/go/v1/responses",
+      "GET https://opencode.ai/zen/go/v1/responses/resp_bg_1",
+      "GET https://opencode.ai/zen/go/v1/responses/resp_bg_1",
+    ]);
+    const postBody = requests[0]!.body!;
+    expect(postBody.background).toBe(true);
+    expect(postBody.store).toBe(true);
+    expect(postBody.stream).toBe(false);
+    expect(postBody.reasoning).toEqual({
+      experimental: { persistent: { deadline: "24h" } },
+      summary: "auto",
+    });
+    expect(postBody.tools).toEqual([
+      { type: "function", name: "bash", description: "run bash", parameters: { type: "object" } },
+      { type: "clock" },
+    ]);
+    expect(streamEvents).toContain("thinking_delta");
+    expect(streamEvents).toContain("text_delta");
+    expect(doneText).toBe("all finished");
+  });
+
+  it("cancels background polling cleanly on AbortSignal", async () => {
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if ((init?.method ?? "GET") === "POST") {
+        return json({ id: "resp_bg_abort", status: "queued" })();
+      }
+      return json({ id: "resp_bg_abort", status: "in_progress" })();
+    };
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 15);
+    const client = createLlmClient({ registration: OPENCODE, apiKey: "k", fetchImpl });
+    await expect(client.complete({
+      model: "gpt-6.3-astra",
+      persistentReasoning: { enabled: true, pollIntervalMs: 100 },
+      messages: [{ role: "user", content: "wait" }],
+    }, { signal: controller.signal })).rejects.toThrow(/Abort/i);
   });
 });

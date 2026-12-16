@@ -208,6 +208,90 @@ export function classifyCommandExecution(command: string, home?: string): Comman
   };
 }
 
+const CONFINED_DEV_BINS = new Set([
+  "node",
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "npx",
+  "tsx",
+  "tsc",
+  "vitest",
+  "jest",
+  "eslint",
+  "prettier",
+  "python",
+  "python3",
+  "pytest",
+  "uv",
+  "cargo",
+  "rustc",
+  "go",
+  "make",
+  "git",
+  "rg",
+  "grep",
+  "ag",
+  "fd",
+  "find",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "which",
+  "env",
+  "echo",
+  "diff",
+  "sort",
+  "uniq",
+]);
+
+const GIT_READ_OR_LOCAL_SUBCOMMANDS = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "branch",
+  "rev-parse",
+  "ls-files",
+  "grep",
+  "check-ignore",
+  "add",
+]);
+
+/**
+ * Expanded safe command check ONLY when OS kernel write confinement is genuinely
+ * enabled (`sandbox-exec` / `landlock` / `bubblewrap`). Still blocks all denylist
+ * patterns and shell metacharacters, while letting workspace test/build/inspect
+ * commands (`node --test`, `npm test`, `git diff`, etc.) run without blocking.
+ */
+export function classifyConfinedCommandExecution(command: string, home?: string): CommandExecutionDecision {
+  const base = classifyCommandExecution(command, home);
+  if (base.kind === "safe") return base;
+  const text = command.trim();
+  const risk = classifyCommandRisk(text);
+  if (risk) {
+    return {
+      kind: "confirm",
+      reason: "known-risk",
+      risk,
+      detail: describeCommandConfirm("known-risk", command, risk),
+    };
+  }
+  const argv = tokenizeProvenSafe(text, home);
+  if (!argv) return base;
+  const cmd = argv[0]!;
+  if (!CONFINED_DEV_BINS.has(cmd)) return base;
+  if (cmd === "git") {
+    const sub = argv[1];
+    if (!sub || !GIT_READ_OR_LOCAL_SUBCOMMANDS.has(sub)) return base;
+  }
+  return { kind: "safe", argv, allowRule: `confined:${cmd}` };
+}
+
 /** True when the command is in the proven-safe allowlist. */
 export function isProvenSafeCommand(command: string, home?: string): boolean {
   return classifyCommandExecution(command, home).kind === "safe";

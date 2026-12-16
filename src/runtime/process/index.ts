@@ -46,6 +46,8 @@ export {
   type SessionRecoveryNotice,
 } from "./kernel-notice.ts";
 
+export { GOAL_FACT_TYPE } from "./kernel-session.ts";
+
 export type {
   KernelAcceptance,
   KernelOperationFact,
